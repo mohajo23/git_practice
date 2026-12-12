@@ -19,14 +19,11 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - uses: android-actions/setup-android@v3
-
-      - uses: gradle/actions/setup-gradle@v4
-
       - name: Build
         run: |
           chmod +x gradlew
           set -o pipefail
+          echo "::notice::ANDROID_HOME=$ANDROID_HOME java=$(java -version 2>&1 | head -1)"
           if ! ./gradlew --no-daemon assembleRelease 2>&1 | tee build.log; then
             grep -E "^e: |error:|What went wrong|FAILURE|Exception|Could not" build.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
             tail -25 build.log | while IFS= read -r l; do echo "::error::$l"; done
@@ -38,6 +35,10 @@ jobs:
         with:
           name: SoundRoute-apk
           path: SoundRoute.apk
+
+      - name: Report failed step
+        if: failure()
+        run: echo "::error::A step before or after the Gradle build failed (see steps list)"
 
       - name: Publish release
         uses: softprops/action-gh-release@v2

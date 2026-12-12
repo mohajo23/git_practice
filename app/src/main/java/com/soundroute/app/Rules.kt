@@ -1,0 +1,53 @@
+package com.soundroute.app
+
+import android.content.Context
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** type: "speaker" | "wired" | "bt" */
+data class Rule(
+    val pkg: String,
+    val label: String,
+    val type: String,
+    val address: String,
+    val name: String,
+)
+
+object RulesStore {
+    private const val PREFS = "rules"
+
+    fun load(ctx: Context): MutableList<Rule> {
+        val raw = ctx.getSharedPreferences(PREFS, 0).getString("rules", "[]") ?: "[]"
+        val arr = JSONArray(raw)
+        return MutableList(arr.length()) { i ->
+            val o = arr.getJSONObject(i)
+            Rule(o.getString("pkg"), o.optString("label"), o.getString("type"),
+                o.optString("address"), o.optString("name"))
+        }
+    }
+
+    fun save(ctx: Context, rules: List<Rule>) {
+        val arr = JSONArray()
+        rules.forEach {
+            arr.put(JSONObject().put("pkg", it.pkg).put("label", it.label).put("type", it.type)
+                .put("address", it.address).put("name", it.name))
+        }
+        ctx.getSharedPreferences(PREFS, 0).edit().putString("rules", arr.toString()).apply()
+    }
+
+    fun isEnabled(ctx: Context) = ctx.getSharedPreferences(PREFS, 0).getBoolean("enabled", true)
+    fun setEnabled(ctx: Context, on: Boolean) =
+        ctx.getSharedPreferences(PREFS, 0).edit().putBoolean("enabled", on).apply()
+
+    /** JSON sent to the router; uids are looked up fresh so reinstalls keep working. */
+    fun routerJson(ctx: Context): String {
+        val arr = JSONArray()
+        if (!isEnabled(ctx)) return arr.toString()
+        for (r in load(ctx)) {
+            val uid = try { ctx.packageManager.getApplicationInfo(r.pkg, 0).uid } catch (_: Exception) { continue }
+            arr.put(JSONObject().put("uid", uid).put("label", r.label).put("type", r.type)
+                .put("address", r.address).put("name", r.name))
+        }
+        return arr.toString()
+    }
+}

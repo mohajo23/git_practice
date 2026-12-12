@@ -1,0 +1,47 @@
+name: Build APK
+
+on:
+  push:
+    branches: [master, "claude/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk SoundRoute.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SoundRoute-apk
+          path: SoundRoute.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: soundroute-v1.0.${{ github.run_number }}
+          name: SoundRoute 1.0.${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
+          make_latest: "true"
+          files: SoundRoute.apk
+          body: |
+            Download **SoundRoute.apk** on your phone and install it.
+            Requires Android 10+ and the Shizuku app (running).

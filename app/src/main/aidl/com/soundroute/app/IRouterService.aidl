@@ -10,4 +10,6 @@ interface IRouterService {
     String status() = 2;
 
     String diagnostics() = 3;
+
+    String setBtOffloadDisabled(boolean disabled) = 4;
 }

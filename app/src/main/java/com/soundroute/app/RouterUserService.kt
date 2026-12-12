@@ -158,10 +158,33 @@ class RouterUserService : IRouterService.Stub {
         audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.forEach {
             appendLine("id=${it.id} type=${it.type} name=${it.productName} addr=${it.address}")
         }
+        appendLine("\n--- Bluetooth offload props ---")
+        for (prop in OFFLOAD_PROPS) appendLine("$prop = ${run("getprop", prop).trim()}")
+        appendLine("\n--- Outputs (audio_policy) ---")
+        append(outputsSection(run("dumpsys", "media.audio_policy")))
         appendLine("\n--- dumpsys audio (policies) ---")
         append(section(run("dumpsys", "audio"), Regex("(?i)audio ?polic|mix|affinit"), 60))
         appendLine("\n--- dumpsys media.audio_policy (mixes) ---")
         append(section(run("dumpsys", "media.audio_policy"), Regex("(?i)mix|uid|affinit|criteri"), 80))
+    }
+
+    override fun setBtOffloadDisabled(disabled: Boolean): String = buildString {
+        val v = if (disabled) "true" else "false"
+        for (prop in listOf("persist.bluetooth.a2dp_offload.disabled", "persist.bluetooth.leaudio_offload.disabled")) {
+            val out = run("setprop", prop, v).trim()
+            val now = run("getprop", prop).trim()
+            appendLine("$prop -> ${if (now == v) "set to $v ✓" else "NOT changed (now '$now') $out"}")
+        }
+    }
+
+    /** The "Outputs dump" part: shows each output stream, its device and active clients. */
+    private fun outputsSection(text: String): String {
+        val lines = text.lines()
+        val start = lines.indexOfFirst { it.contains("Outputs dump", ignoreCase = true) }
+        if (start < 0) return "(no Outputs dump section)\n"
+        return lines.drop(start).filter { l ->
+            Regex("(?i)output|I/O handle|devices|flags|mix port|uid|state|session|io handle|Latency|Active").containsMatchIn(l)
+        }.take(140).joinToString("\n", postfix = "\n")
     }
 
     private fun run(vararg cmd: String): String = try {
@@ -313,6 +336,12 @@ class RouterUserService : IRouterService.Stub {
         private const val ROUTE_FLAG_RENDER = 0x1
 
         // A2DP, hearing aid, LE audio headset / speaker / broadcast
+        private val OFFLOAD_PROPS = listOf(
+            "ro.bluetooth.a2dp_offload.supported", "persist.bluetooth.a2dp_offload.disabled",
+            "persist.bluetooth.bluetooth_audio_hal.disabled", "ro.bluetooth.leaudio_offload.supported",
+            "persist.bluetooth.leaudio_offload.disabled", "persist.vendor.qcom.bluetooth.enable.splita2dp",
+            "persist.vendor.qcom.bluetooth.a2dp_offload_cap", "vendor.audio.feature.a2dp_offload.enable",
+        )
         private val BT_TYPES = setOf(8, 23, 26, 27, 30)
         // wired headset/headphones, line analog/digital, USB device/headset, HDMI
         private val WIRED_TYPES = setOf(3, 4, 5, 6, 9, 11, 22)

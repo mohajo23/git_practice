@@ -142,6 +142,23 @@ class MainActivity : Activity() {
             })
         })
 
+        root.addView(heading("4. Fix: both apps go to the same output"))
+        root.addView(TextView(this).apply {
+            text = "Some phones send Bluetooth through the same channel as the speaker (\"hardware offload\"), so they can't play to both at once. " +
+                "This tries to turn offload off. Restart the phone after, then start Shizuku again."
+        })
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(Button(this@MainActivity).apply {
+                text = "Disable BT offload"
+                setOnClickListener { offload(true) }
+            })
+            addView(Button(this@MainActivity).apply {
+                text = "Undo"
+                setOnClickListener { offload(false) }
+            })
+        })
+
         setContentView(ScrollView(this).apply { addView(root) })
     }
 
@@ -180,6 +197,16 @@ class MainActivity : Activity() {
                     }
                 })
             })
+        }
+    }
+
+    private fun offload(disable: Boolean) {
+        Router.setOffloadDisabled(disable) { result ->
+            AlertDialog.Builder(this)
+                .setTitle(if (disable) "Disable Bluetooth offload" else "Restore Bluetooth offload")
+                .setMessage(result + "\nIf it says ✓, restart your phone, start Shizuku again, then open SoundRoute.")
+                .setPositiveButton("OK", null)
+                .show()
         }
     }
 

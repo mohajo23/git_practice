@@ -92,6 +92,14 @@ object Router {
         }
     }
 
+    fun setOffloadDisabled(disabled: Boolean, cb: (String) -> Unit) {
+        val s = service ?: run { cb("Router not connected. Start Shizuku first."); return }
+        io.execute {
+            val text = try { s.setBtOffloadDisabled(disabled) } catch (t: Throwable) { "failed: ${t.message}" }
+            main.post { cb(text) }
+        }
+    }
+
     fun shutdown() {
         try { Shizuku.unbindUserService(args, connection, true) } catch (_: Throwable) { }
         service = null

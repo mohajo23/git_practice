@@ -1,7 +1,10 @@
 package com.soundroute.app
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
+import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -31,6 +34,8 @@ class RouterUserService : IRouterService.Stub {
     private var mixStatus = ""
     private var lastRegister = "not attempted"
     private val affinityLog = mutableListOf<String>()
+    private val bridges = mutableListOf<Bridge>()
+    private val bridgeLog = mutableListOf<String>()
     @Volatile private var lastStatus = "Starting"
 
     private val reapply = Runnable { synchronized(this) { applyInternal() } }
@@ -147,6 +152,8 @@ class RouterUserService : IRouterService.Stub {
         appendLine("Router uid: ${Process.myUid()}, context pkg: ${context?.opPackageName}")
         appendLine("Policy: $lastRegister, active=${policy != null}")
         affinityLog.forEach { appendLine("Affinity: $it") }
+        bridgeLog.forEach { appendLine("Bridge: $it") }
+        bridges.forEach { appendLine("Bridge state: ${it.state()}") }
         appendLine("\n--- Status ---\n$lastStatus")
         appendLine("\n--- Rules ---")
         try {
@@ -251,6 +258,7 @@ class RouterUserService : IRouterService.Stub {
                 if (code != 0) lines.add(0, "⚠ Android rejected the routing policy (code $code)")
             }
             if (groups.isNotEmpty()) lines += "Routing policy: $lastRegister"
+            bridgeLog.forEach { lines += it }
             if (mixStatus.isNotEmpty()) lines += mixStatus
             lastStatus = if (lines.isEmpty()) "No active rules" else lines.joinToString("\n")
         } catch (t: Throwable) {
@@ -286,6 +294,7 @@ class RouterUserService : IRouterService.Stub {
             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             .build()
 
+        val loopbackMixes = mutableListOf<Pair<Any, AudioDeviceInfo>>()
         val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(ctx)
         try {
             policyBuilderCls.getMethod("setLooper", Looper::class.java).invoke(policyBuilder, handler!!.looper)
@@ -299,9 +308,18 @@ class RouterUserService : IRouterService.Stub {
 
             val mb = mixBuilderCls.getConstructor(ruleCls).newInstance(rule)
             mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mb, format)
-            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_RENDER)
-            mixBuilderCls.getMethod("setDevice", AudioDeviceInfo::class.java).invoke(mb, device)
+            // Bluetooth targets: route directly. Other targets (speaker, wired): capture the
+            // app's audio and replay it ourselves on a separate low-latency stream, because
+            // many phones share one stream between speaker and Bluetooth and can't split it.
+            val bridge = device.type !in BT_TYPES
+            if (bridge) {
+                mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_LOOP_BACK)
+            } else {
+                mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_RENDER)
+                mixBuilderCls.getMethod("setDevice", AudioDeviceInfo::class.java).invoke(mb, device)
+            }
             val mix = mixBuilderCls.getMethod("build").invoke(mb)
+            if (bridge) loopbackMixes += mix!! to device
 
             policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, mix)
         }
@@ -313,6 +331,18 @@ class RouterUserService : IRouterService.Stub {
         affinityLog.clear()
         if (code == 0) {
             policy = newPolicy
+            bridgeLog.clear()
+            for ((mix, device) in loopbackMixes) {
+                try {
+                    val rec = policyCls.getMethod("createAudioRecordSink", mixCls).invoke(newPolicy, mix) as AudioRecord
+                    bridges += Bridge(rec, device).also { it.start() }
+                    bridgeLog += "bridge -> ${device.productName} (${device.type}) started"
+                } catch (t: Throwable) {
+                    val c = t.cause ?: t
+                    bridgeLog += "bridge -> ${device.productName} FAILED: ${c.javaClass.simpleName}: ${c.message}"
+                    Log.e(TAG, "bridge", c)
+                }
+            }
             // Also pin each app to its device; car audio uses this to keep zones apart.
             for ((device, uids) in groups) for (uid in uids.distinct()) {
                 try {
@@ -329,6 +359,8 @@ class RouterUserService : IRouterService.Stub {
     }
 
     private fun unregister() {
+        bridges.forEach { it.shutdown() }
+        bridges.clear()
         val p = policy ?: return
         policy = null
         val am = audioManager ?: return
@@ -350,6 +382,7 @@ class RouterUserService : IRouterService.Stub {
         private const val ROOT_UID = 0
         private const val RULE_MATCH_UID = 0x1 shl 2
         private const val ROUTE_FLAG_RENDER = 0x1
+        private const val ROUTE_FLAG_LOOP_BACK = 0x2
 
         // A2DP, hearing aid, LE audio headset / speaker / broadcast
         private val OFFLOAD_PROPS = listOf(
@@ -361,5 +394,58 @@ class RouterUserService : IRouterService.Stub {
         private val BT_TYPES = setOf(8, 23, 26, 27, 30)
         // wired headset/headphones, line analog/digital, USB device/headset, HDMI
         private val WIRED_TYPES = setOf(3, 4, 5, 6, 9, 11, 22)
+    }
+}
+
+/** Copies a captured app's audio to an AudioTrack on its own low-latency stream. */
+private class Bridge(private val record: AudioRecord, private val device: AudioDeviceInfo) : Thread("SoundRouteBridge") {
+    @Volatile private var running = true
+    @Volatile private var info = "starting"
+    @Volatile private var frames = 0L
+
+    fun state() = "$info, bytes=$frames, record=${record.recordingState}"
+
+    fun shutdown() {
+        running = false
+        try { record.stop() } catch (_: Throwable) { }
+        join(1000)
+    }
+
+    override fun run() {
+        var track: AudioTrack? = null
+        try {
+            val fmt = record.format
+            val rate = fmt.sampleRate.takeIf { it > 0 } ?: 48000
+            val outMask = if (fmt.channelCount == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
+            val enc = AudioFormat.ENCODING_PCM_16BIT
+            val minBuf = AudioTrack.getMinBufferSize(rate, outMask, enc)
+            val t = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                    .build())
+                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(outMask).setEncoding(enc).build())
+                .setBufferSizeInBytes(minBuf * 2)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track = t
+            t.setPreferredDevice(device)
+            record.startRecording()
+            t.play()
+            info = "running ${rate}Hz ch=${fmt.channelCount} -> ${device.productName}"
+            val buf = ByteArray(maxOf(minBuf, 3840))
+            while (running) {
+                val n = record.read(buf, 0, buf.size)
+                if (n > 0) { t.write(buf, 0, n); frames += n }
+                else if (n < 0) { info = "read error $n"; break }
+            }
+        } catch (t: Throwable) {
+            info = "crashed: ${t.javaClass.simpleName}: ${t.message}"
+            Log.e("SoundRouteBridge", "bridge", t)
+        } finally {
+            try { track?.stop(); track?.release() } catch (_: Throwable) { }
+            try { record.release() } catch (_: Throwable) { }
+        }
     }
 }

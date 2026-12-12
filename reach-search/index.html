@@ -50,6 +50,7 @@ button:disabled{opacity:.5;cursor:default}
 .links{margin-top:4px;font-size:14px;display:flex;gap:14px}
 .links a{color:var(--area);font-weight:600}
 #more{width:100%;margin-top:10px}
+#gbox a{color:var(--area)}#gsteps{padding-left:18px}#gsteps li{margin:4px 0}
 .leaflet-popup-content{font:14px/1.4 Manrope,system-ui,sans-serif}
 @media(max-width:800px){
   #app{grid-template-columns:minmax(0,1fr);grid-template-rows:45vh auto;height:auto}
@@ -89,6 +90,21 @@ button:disabled{opacity:.5;cursor:default}
       </div>
       <p class="hint" id="limitHint"></p>
 
+      <span class="lab">Place data from</span>
+      <div class="seg" id="sources"></div>
+      <div id="gbox" hidden>
+        <label for="gkey">Your Google Maps API key</label>
+        <input id="gkey" type="password" placeholder="AIza…" spellcheck="false">
+        <p class="hint">Saved only in this browser. <a href="#" id="ghelp">How to get a key</a></p>
+        <ol id="gsteps" class="hint" hidden>
+          <li>Go to console.cloud.google.com and create a project (billing must be on; normal personal use stays inside Google's free monthly allowance).</li>
+          <li>APIs &amp; Services → Library: enable <b>Places API (New)</b> and <b>Routes API</b>.</li>
+          <li>APIs &amp; Services → Credentials → Create credentials → API key.</li>
+          <li>Restrict it: Application restriction “Websites”, add <code>raw.githack.com/*</code>; API restriction to the two APIs above.</li>
+          <li>Paste the key here.</li>
+        </ol>
+      </div>
+
       <button class="primary" id="go" type="submit">Search</button>
     </form>
     <section id="out" aria-live="polite">
@@ -104,33 +120,34 @@ button:disabled{opacity:.5;cursor:default}
 <script>
 {
 const VALHALLA = 'https://valhalla1.openstreetmap.de';
-const OVERPASS = ['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+const OVERPASS = ['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
 const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
 const EXACT_MAX = 200;   // how many results get an exact travel time
 const BATCH = 40;        // targets per matrix request (public server limit)
 const PAGE = 100;
 
 const CATS = [
-  {id:'pool', label:'Swimming pools', one:'swimming pool', q:['nwr["leisure"="swimming_pool"]["name"]','nwr["leisure"="sports_centre"]["sport"~"swimming"]','nwr["leisure"="water_park"]']},
-  {id:'restaurant', label:'Restaurants', one:'restaurant', q:['nwr["amenity"="restaurant"]']},
-  {id:'cafe', label:'Cafés', one:'café', q:['nwr["amenity"="cafe"]']},
-  {id:'fastfood', label:'Fast food', one:'fast food place', q:['nwr["amenity"="fast_food"]']},
-  {id:'supermarket', label:'Supermarkets', one:'supermarket', q:['nwr["shop"="supermarket"]']},
-  {id:'pharmacy', label:'Pharmacies', one:'pharmacy', plural:'pharmacies', q:['nwr["amenity"="pharmacy"]']},
-  {id:'gym', label:'Gyms', one:'gym', q:['nwr["leisure"="fitness_centre"]']},
-  {id:'park', label:'Parks', one:'park', q:['nwr["leisure"="park"]["name"]']},
-  {id:'playground', label:'Playgrounds', one:'playground', q:['nwr["leisure"="playground"]']},
-  {id:'fuel', label:'Petrol stations', one:'petrol station', q:['nwr["amenity"="fuel"]']},
-  {id:'ev', label:'EV charging', one:'EV charger', q:['nwr["amenity"="charging_station"]']},
-  {id:'hospital', label:'Hospitals', one:'hospital', q:['nwr["amenity"="hospital"]']},
-  {id:'school', label:'Schools', one:'school', q:['nwr["amenity"="school"]']},
-  {id:'atm', label:'ATMs', one:'ATM', q:['nwr["amenity"="atm"]']},
+  {id:'pool', gt:'swimming_pool', gq:'swimming pool', label:'Swimming pools', one:'swimming pool', q:['nwr["leisure"="swimming_pool"]["name"]','nwr["leisure"="sports_centre"]["sport"~"swimming"]','nwr["leisure"="water_park"]']},
+  {id:'restaurant', gt:'restaurant', gq:'restaurant', label:'Restaurants', one:'restaurant', q:['nwr["amenity"="restaurant"]']},
+  {id:'cafe', gt:'cafe', gq:'cafe', label:'Cafés', one:'café', q:['nwr["amenity"="cafe"]']},
+  {id:'fastfood', gt:'fast_food_restaurant', gq:'fast food', label:'Fast food', one:'fast food place', q:['nwr["amenity"="fast_food"]']},
+  {id:'supermarket', gt:'supermarket', gq:'supermarket', label:'Supermarkets', one:'supermarket', q:['nwr["shop"="supermarket"]']},
+  {id:'pharmacy', gt:'pharmacy', gq:'pharmacy', label:'Pharmacies', one:'pharmacy', plural:'pharmacies', q:['nwr["amenity"="pharmacy"]']},
+  {id:'gym', gt:'gym', gq:'gym', label:'Gyms', one:'gym', q:['nwr["leisure"="fitness_centre"]']},
+  {id:'park', gt:'park', gq:'park', label:'Parks', one:'park', q:['nwr["leisure"="park"]["name"]']},
+  {id:'playground', gt:'playground', gq:'playground', label:'Playgrounds', one:'playground', q:['nwr["leisure"="playground"]']},
+  {id:'fuel', gt:'gas_station', gq:'petrol station', label:'Petrol stations', one:'petrol station', q:['nwr["amenity"="fuel"]']},
+  {id:'ev', gt:'electric_vehicle_charging_station', gq:'EV charging station', label:'EV charging', one:'EV charger', q:['nwr["amenity"="charging_station"]']},
+  {id:'hospital', gt:'hospital', gq:'hospital', label:'Hospitals', one:'hospital', q:['nwr["amenity"="hospital"]']},
+  {id:'school', gt:'school', gq:'school', label:'Schools', one:'school', q:['nwr["amenity"="school"]']},
+  {id:'atm', gt:'atm', gq:'ATM', label:'ATMs', one:'ATM', q:['nwr["amenity"="atm"]']},
 ];
 const MODES = [
-  {id:'auto', label:'Car', word:'drive', g:'driving', a:'d', maxMin:120, maxKm:100},
-  {id:'pedestrian', label:'Walk', word:'walk', g:'walking', a:'w', maxMin:120, maxKm:15},
-  {id:'bicycle', label:'Bike', word:'cycle', g:'bicycling', a:'', maxMin:120, maxKm:50},
+  {id:'auto', label:'Car', word:'drive', g:'driving', gm:'DRIVE', a:'d', maxMin:120, maxKm:100},
+  {id:'pedestrian', label:'Walk', word:'walk', g:'walking', gm:'WALK', a:'w', maxMin:120, maxKm:15},
+  {id:'bicycle', label:'Bike', word:'cycle', g:'bicycling', gm:'BICYCLE', a:'', maxMin:120, maxKm:50},
 ];
+const SOURCES = [{id:'osm', label:'OpenStreetMap (free)'}, {id:'google', label:'Google'}];
 const UNITS = [{id:'min', label:'minutes'}, {id:'km', label:'km by road'}];
 
 const $ = id => document.getElementById(id);
@@ -139,7 +156,7 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 let saved = {};
 try { saved = JSON.parse(localStorage.getItem('reach-search') || '{}'); } catch (e) {}
-const st = {cat: saved.cat || 'restaurant', mode: saved.mode || 'pedestrian', unit: saved.unit || 'km', amount: saved.amount ?? 1, origin: saved.origin || null, custom: saved.custom || ''};
+const st = {cat: saved.cat || 'restaurant', mode: saved.mode || 'pedestrian', unit: saved.unit || 'km', amount: saved.amount ?? 1, origin: saved.origin || null, custom: saved.custom || '', source: saved.source || 'osm', gkey: saved.gkey || ''};
 function save() { try { localStorage.setItem('reach-search', JSON.stringify(st)); } catch (e) {} }
 
 // ---------- Map ----------
@@ -172,6 +189,11 @@ function seg(el, items, key, onChange) {
 const syncCats = seg($('cats'), CATS, 'cat');
 seg($('modes'), MODES, 'mode', hint);
 seg($('units'), UNITS, 'unit', hint);
+const srcSync = () => { $('gbox').hidden = st.source !== 'google'; };
+seg($('sources'), SOURCES, 'source', srcSync); srcSync();
+$('gkey').value = st.gkey;
+$('gkey').addEventListener('input', () => { st.gkey = $('gkey').value.trim(); save(); });
+$('ghelp').addEventListener('click', e => { e.preventDefault(); $('gsteps').hidden = !$('gsteps').hidden; });
 $('amount').value = st.amount;
 $('custom').value = st.custom;
 $('custom').addEventListener('input', () => {
@@ -242,12 +264,6 @@ function inArea(lon, lat, polys) {
   return polys.some(p => inRing(lon, lat, p[0]) && !p.slice(1).some(h => inRing(lon, lat, h)));
 }
 function ringArea(r) { let a = 0; for (let i = 0, j = r.length - 1; i < r.length; j = i++) a += (r[j][0] + r[i][0]) * (r[j][1] - r[i][1]); return Math.abs(a / 2); }
-function overpassPoly(polys) {
-  const ring = polys.map(p => p[0]).sort((a, b) => ringArea(b) - ringArea(a))[0];
-  const step = Math.max(1, Math.ceil(ring.length / 250));
-  const pts = ring.filter((_, i) => i % step === 0);
-  return pts.map(([lon, lat]) => `${lat.toFixed(5)} ${lon.toFixed(5)}`).join(' ');
-}
 function haversine(a, b) {
   const R = 6371, t = Math.PI / 180;
   const dLat = (b.lat - a.lat) * t, dLon = (b.lon - a.lon) * t;
@@ -256,8 +272,15 @@ function haversine(a, b) {
 }
 
 // ---------- Services ----------
+async function tfetch(url, opts = {}, ms = 30000) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms);
+  try { return await fetch(url, {...opts, signal: c.signal}); }
+  catch (e) { throw new Error(e.name === 'AbortError' ? 'the service took too long to answer' : 'could not reach the service'); }
+  finally { clearTimeout(t); }
+}
 async function valhalla(path, body) {
-  const r = await fetch(`${VALHALLA}/${path}?json=${encodeURIComponent(JSON.stringify(body))}`);
+  const r = await tfetch(`${VALHALLA}/${path}?json=${encodeURIComponent(JSON.stringify(body))}`, {}, 30000);
   const data = await r.json().catch(() => ({}));
   if (!r.ok || data.error) throw new Error(data.error || `routing service error ${r.status}`);
   return data;
@@ -266,12 +289,47 @@ async function overpass(query) {
   let last;
   for (const url of OVERPASS) {
     try {
-      const r = await fetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(query), headers: {'Content-Type': 'application/x-www-form-urlencoded'}});
+      const r = await tfetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(query), headers: {'Content-Type': 'application/x-www-form-urlencoded'}}, 25000);
       if (r.ok) return await r.json();
       last = new Error(r.status === 429 ? 'the places service is busy, try again in a minute' : `places service error ${r.status}`);
     } catch (e) { last = e; }
   }
-  throw last;
+  throw new Error((last && last.message || 'places service failed') + ' (the free OpenStreetMap servers are busy; try again, or switch to Google)');
+}
+async function google(url, body, mask) {
+  const r = await tfetch(url, {method: 'POST', body: JSON.stringify(body), headers: {'Content-Type': 'application/json', 'X-Goog-Api-Key': st.gkey, 'X-Goog-FieldMask': mask}}, 30000);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error('Google: ' + ((Array.isArray(data) ? data[0] : data)?.error?.message || `error ${r.status}`));
+  return data;
+}
+// Google Text Search returns at most 60 results per area, so split crowded areas into quarters.
+async function googlePlaces(polys, cat, custom, onProgress) {
+  let w = 180, e = -180, s = 90, n = -90;
+  for (const p of polys) for (const [x, y] of p[0]) { w = Math.min(w, x); e = Math.max(e, x); s = Math.min(s, y); n = Math.max(n, y); }
+  const touches = b => polys.some(p => p[0].some(([x, y]) => x >= b.w && x <= b.e && y >= b.s && y <= b.n)) ||
+    [[b.w, b.s], [b.w, b.n], [b.e, b.s], [b.e, b.n], [(b.w + b.e) / 2, (b.s + b.n) / 2]].some(([x, y]) => inArea(x, y, polys));
+  const queue = [{w, e, s, n, depth: 0}], found = new Map();
+  let calls = 0; const MAX_CALLS = 45;
+  while (queue.length && calls < MAX_CALLS) {
+    const b = queue.shift();
+    if (!touches(b)) continue;
+    let token = '', got = 0;
+    do {
+      const body = {textQuery: cat ? cat.gq : custom, pageSize: 20, locationRestriction: {rectangle: {low: {latitude: b.s, longitude: b.w}, high: {latitude: b.n, longitude: b.e}}}};
+      if (cat) { body.includedType = cat.gt; body.strictTypeFiltering = true; }
+      if (token) body.pageToken = token;
+      const d = await google('https://places.googleapis.com/v1/places:searchText', body, 'places.id,places.displayName,places.location,places.formattedAddress,places.primaryTypeDisplayName,places.googleMapsUri,places.businessStatus,nextPageToken');
+      calls++;
+      for (const p of d.places || []) { got++; if (p.businessStatus !== 'CLOSED_PERMANENTLY') found.set(p.id, p); }
+      token = d.nextPageToken || '';
+      onProgress(found.size);
+    } while (token && calls < MAX_CALLS);
+    if (got >= 60 && b.depth < 4) {
+      const mx = (b.w + b.e) / 2, my = (b.s + b.n) / 2, d = b.depth + 1;
+      queue.push({w: b.w, e: mx, s: b.s, n: my, depth: d}, {w: mx, e: b.e, s: b.s, n: my, depth: d}, {w: b.w, e: mx, s: my, n: b.n, depth: d}, {w: mx, e: b.e, s: my, n: b.n, depth: d});
+    }
+  }
+  return {places: [...found.values()], capped: calls >= MAX_CALLS && queue.length > 0};
 }
 function tagQuery(text) {
   const clean = s => s.replace(/["\\]/g, '');
@@ -299,13 +357,15 @@ async function search() {
   const cat = CATS.find(c => c.id === st.cat);
   const custom = st.custom;
   if (!cat && !custom) return status('Pick what you are looking for.', true);
+  const useGoogle = st.source === 'google';
+  if (useGoogle && !st.gkey) { $('gsteps').hidden = false; return status('Paste your Google Maps API key first (steps below).', true); }
 
   $('go').disabled = true;
   $('summary').innerHTML = ''; $('list').innerHTML = ''; $('more').hidden = true;
   areaLayer.clearLayers(); pinLayer.clearLayers();
   results = []; shown = 0;
   const o = st.origin;
-  ctx = {mode, amount, unit: st.unit, cat, custom, o};
+  ctx = {mode, amount, unit: st.unit, cat, custom, o, google: useGoogle, capped: false};
   try {
     status('Step 1 of 3 · Working out where you can reach…');
     const contour = st.unit === 'min' ? {time: amount} : {distance: amount};
@@ -317,20 +377,31 @@ async function search() {
     map.fitBounds(area.getBounds(), {padding: [20, 20]});
 
     status('Step 2 of 3 · Finding places inside that area…');
-    const poly = overpassPoly(polys);
-    const qs = cat ? cat.q : tagQuery(custom);
-    const query = `[out:json][timeout:90];(${qs.map(s => `${s}(poly:"${poly}");`).join('')});out center tags qt;`;
-    const data = await overpass(query);
+    let raw = [];
+    if (useGoogle) {
+      const g = await googlePlaces(polys, cat, custom, n => { if (id === runId) status(`Step 2 of 3 · Finding places on Google… ${n} so far`); });
+      ctx.capped = g.capped;
+      raw = g.places.map(p => ({lat: p.location.latitude, lon: p.location.longitude, name: p.displayName?.text || '', kind: p.primaryTypeDisplayName?.text || '', addr: p.formattedAddress || '', pid: p.id, key: p.id}));
+    } else {
+      const bb = L.geoJSON(iso).getBounds();
+      const bbox = [bb.getSouth(), bb.getWest(), bb.getNorth(), bb.getEast()].map(v => v.toFixed(5)).join(',');
+      const qs = cat ? cat.q : tagQuery(custom);
+      const query = `[out:json][timeout:60][bbox:${bbox}];(${qs.map(s => s + ';').join('')});out center tags qt;`;
+      const data = await overpass(query);
+      for (const el of data.elements || []) {
+        const t = el.tags || {};
+        raw.push({lat: el.lat ?? el.center?.lat, lon: el.lon ?? el.center?.lon, name: t.name || t.brand || '', kind: kindOf(t), key: el.type + el.id});
+      }
+    }
     if (id !== runId) return;
 
     const seen = new Set(), byName = new Map();
-    for (const el of data.elements || []) {
-      const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
+    for (const r of raw) {
+      const {lat, lon} = r;
       if (lat == null || lon == null) continue;
-      const key = el.type + el.id; if (seen.has(key)) continue; seen.add(key);
+      if (seen.has(r.key)) continue; seen.add(r.key);
       if (!inArea(lon, lat, polys)) continue;
-      const t = el.tags || {};
-      const item = {lat, lon, name: t.name || t.brand || '', kind: kindOf(t), tags: t, crow: haversine(o, {lat, lon}), time: null, dist: null};
+      const item = {...r, crow: haversine(o, {lat, lon}), time: null, dist: null};
       // drop duplicates: same name within 200 m (e.g. a pool inside a sports centre)
       if (item.name) {
         const k = item.name.toLowerCase();
@@ -345,7 +416,27 @@ async function search() {
     renderSummary(false);
     renderList(true);
 
-    if (results.length) {
+    if (results.length && useGoogle) {
+      const G = 200, limit = st.unit === 'min' ? amount * 60 : amount * 1000;
+      for (let i = 0; i < results.length; i += G) {
+        if (id !== runId) return;
+        status(`Step 3 of 3 · Getting Google ${mode.word} times (${Math.min(i + G, results.length)} of ${results.length})…`);
+        const chunk = results.slice(i, i + G);
+        const body = {origins: [{waypoint: {location: {latLng: {latitude: o.lat, longitude: o.lon}}}}], destinations: chunk.map(p => ({waypoint: {location: {latLng: {latitude: p.lat, longitude: p.lon}}}})), travelMode: mode.gm};
+        const rows = await google('https://routes.googleapis.com/distanceMatrix/v2:computeRouteMatrix', body, 'destinationIndex,duration,distanceMeters,condition');
+        for (const r of Array.isArray(rows) ? rows : []) {
+          const p = chunk[r.destinationIndex];
+          if (p && r.condition === 'ROUTE_EXISTS') { p.time = parseInt(r.duration) || 0; p.dist = (r.distanceMeters || 0) / 1000; }
+        }
+      }
+      if (id !== runId) return;
+      const limitOf = p => st.unit === 'min' ? p.time : p.dist * 1000;
+      results = results.filter(p => p.time == null || limitOf(p) <= limit);
+      results.sort((a, b) => (a.time ?? 1e12) - (b.time ?? 1e12) || a.crow - b.crow);
+      drawPins();
+      renderSummary(true);
+      renderList(true);
+    } else if (results.length) {
       const exact = results.slice(0, EXACT_MAX);
       for (let i = 0; i < exact.length; i += BATCH) {
         if (id !== runId) return;
@@ -380,13 +471,15 @@ function renderSummary(done) {
   const limit = unit === 'min' ? `${amount} min ${mode.word}` : `${amount} km ${mode.word} by road`;
   let note = '';
   if (!done && n) note = 'Calculating exact travel times…';
-  if (done && n > EXACT_MAX) note = `All ${n} are inside the area. Exact times are shown for the nearest ${EXACT_MAX}.`;
-  $('summary').innerHTML = `<span class="count">${n}</span><div class="sumtxt">${esc(what)} within ${esc(limit)}</div>${note ? `<div class="note">${esc(note)}</div>` : ''}<div class="note">Place data from OpenStreetMap, so coverage varies by area.</div>`;
+  if (done && !ctx.google && n > EXACT_MAX) note = `All ${n} are inside the area. Exact times are shown for the nearest ${EXACT_MAX}.`;
+  if (ctx.capped) note = (note ? note + ' ' : '') + 'This area is very busy, so the count may be incomplete.';
+  const src = ctx.google ? 'Place data and travel times from Google.' : 'Place data from OpenStreetMap, so coverage varies by area.';
+  $('summary').innerHTML = `<span class="count">${n}</span><div class="sumtxt">${esc(what)} within ${esc(limit)}</div>${note ? `<div class="note">${esc(note)}</div>` : ''}<div class="note">${src}</div>`;
 }
 
 function links(p) {
   const {o, mode} = ctx;
-  const g = `https://www.google.com/maps/dir/?api=1&origin=${o.lat},${o.lon}&destination=${p.lat},${p.lon}&travelmode=${mode.g}`;
+  const g = `https://www.google.com/maps/dir/?api=1&origin=${o.lat},${o.lon}&destination=${p.pid ? encodeURIComponent(p.name || `${p.lat},${p.lon}`) + '&destination_place_id=' + encodeURIComponent(p.pid) : p.lat + ',' + p.lon}&travelmode=${mode.g}`;
   const a = `https://maps.apple.com/?saddr=${o.lat},${o.lon}&daddr=${p.lat},${p.lon}${mode.a ? '&dirflg=' + mode.a : ''}`;
   return `<a href="${esc(g)}" target="_blank" rel="noopener">Google Maps</a><a href="${esc(a)}" target="_blank" rel="noopener">Apple Maps</a>`;
 }
@@ -405,7 +498,7 @@ function drawPins() {
 function renderList(reset) {
   if (reset) { $('list').innerHTML = ''; shown = 0; }
   const next = results.slice(shown, shown + PAGE);
-  $('list').insertAdjacentHTML('beforeend', next.map((p, k) => `<li data-i="${shown + k}"><span class="tm">${esc(p.time != null ? fmtTime(p.time) : '')}</span><div class="nm">${esc(label(p))}</div><div class="meta">${esc([p.name ? p.kind : '', p.time != null ? fmtKm(p.dist) + ' by road' : fmtKm(p.crow) + ' straight line'].filter(Boolean).join(' · '))}</div><div class="links">${links(p)}</div></li>`).join(''));
+  $('list').insertAdjacentHTML('beforeend', next.map((p, k) => `<li data-i="${shown + k}"><span class="tm">${esc(p.time != null ? fmtTime(p.time) : '')}</span><div class="nm">${esc(label(p))}</div><div class="meta">${esc([p.name ? p.kind : '', p.addr || '', p.time != null ? fmtKm(p.dist) + ' by road' : fmtKm(p.crow) + ' straight line'].filter(Boolean).join(' · '))}</div><div class="links">${links(p)}</div></li>`).join(''));
   shown += next.length;
   $('more').hidden = shown >= results.length;
   $('more').textContent = `Show more (${results.length - shown} left)`;

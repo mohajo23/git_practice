@@ -1,0 +1,425 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reach search</title>
+<meta name="description" content="Find places by real travel time or road distance: every pool within an hour's drive, every restaurant within a 1 km walk.">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;600;700;800&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#101418);--ink:light-dark(#101418,#eef1f4);--mute:light-dark(#5b6570,#9aa5b1);--line:light-dark(#e3e6ea,#26303a);--soft:light-dark(#f4f6f8,#18212a);--acc:#ffd84a;--area:#2f6fde;--pin:#e5484d}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Manrope,system-ui,sans-serif;overflow-x:clip}
+#app{display:grid;grid-template-columns:420px minmax(0,1fr);height:100%}
+#panel{overflow-y:auto;border-right:1px solid var(--line);padding:20px 20px 40px}
+#map{height:100%}
+h1{font-size:34px;line-height:1.05;margin:0 0 6px;font-weight:800}
+header p{margin:0 0 18px;color:var(--mute)}
+label,.lab{display:block;font-weight:700;font-size:14px;margin:18px 0 8px}
+input{font:inherit;font-size:16px;width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink);min-height:44px}
+input:focus-visible,button:focus-visible{outline:3px solid var(--area);outline-offset:2px}
+button{font:inherit;font-size:15px;min-height:44px;padding:8px 14px;border-radius:10px;border:1px solid var(--line);background:var(--soft);color:var(--ink);cursor:pointer;font-weight:600}
+button:disabled{opacity:.5;cursor:default}
+.row{display:flex;gap:8px;align-items:stretch}
+.row input{flex:1}
+.hint{font-size:13px;color:var(--mute);margin:6px 0 0}
+#addrResults button{display:block;width:100%;text-align:left;margin-top:6px;font-weight:400;font-size:14px}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px}
+.chips button{min-height:38px;padding:6px 12px;border-radius:999px;font-size:14px}
+.chips button[aria-pressed=true],.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.seg{display:flex;border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.seg button{flex:1;border:0;border-radius:0;background:transparent}
+.seg button+button{border-left:1px solid var(--line)}
+#amount{width:110px;flex:none}
+.primary{width:100%;margin-top:20px;background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:800;font-size:17px;min-height:50px}
+#status{margin-top:18px;font-size:14px;color:var(--mute)}
+#status.err{color:var(--pin);font-weight:600}
+#summary{margin-top:14px}
+.count{display:inline-block;background:var(--acc);color:#101418;font-weight:800;font-size:44px;line-height:1;padding:6px 12px;border-radius:8px}
+.sumtxt{font-size:18px;font-weight:700;margin-top:8px}
+.note{font-size:13px;color:var(--mute);margin-top:4px}
+#list{list-style:none;padding:0;margin:16px 0 0}
+#list li{padding:12px 4px;border-top:1px solid var(--line);cursor:pointer}
+#list li:hover{background:var(--soft)}
+.nm{font-weight:700}
+.meta{font-size:14px;color:var(--mute)}
+.tm{float:right;font-weight:800;font-size:15px;color:var(--ink);margin-left:8px}
+.links{margin-top:4px;font-size:14px;display:flex;gap:14px}
+.links a{color:var(--area);font-weight:600}
+#more{width:100%;margin-top:10px}
+.leaflet-popup-content{font:14px/1.4 Manrope,system-ui,sans-serif}
+@media(max-width:800px){
+  #app{grid-template-columns:minmax(0,1fr);grid-template-rows:45vh auto;height:auto}
+  #map{grid-row:1;height:45vh;position:sticky;top:0;z-index:0}
+  #panel{grid-row:2;border-right:0;overflow:visible}
+}
+@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="panel">
+    <header>
+      <h1>Reach search</h1>
+      <p>Find places by real travel time or road distance, not as the crow flies.</p>
+    </header>
+    <form id="f" autocomplete="off">
+      <label for="addr">Starting from</label>
+      <div class="row">
+        <input id="addr" placeholder="Address or place">
+        <button type="button" id="locate">My location</button>
+      </div>
+      <div id="addrResults"></div>
+      <p class="hint" id="originTxt">Or tap the map to set the starting point.</p>
+
+      <span class="lab">Looking for</span>
+      <div class="chips" id="cats"></div>
+      <input id="custom" placeholder="Or a name (Starbucks) or OSM tag (amenity=bar)" aria-label="Custom search">
+
+      <span class="lab">Getting there by</span>
+      <div class="seg" id="modes"></div>
+
+      <label for="amount">Within</label>
+      <div class="row">
+        <input type="number" id="amount" min="0.1" step="any" value="60" inputmode="decimal">
+        <div class="seg" id="units" style="flex:1"></div>
+      </div>
+      <p class="hint" id="limitHint"></p>
+
+      <button class="primary" id="go" type="submit">Search</button>
+    </form>
+    <section id="out" aria-live="polite">
+      <div id="status"></div>
+      <div id="summary"></div>
+      <ol id="list"></ol>
+      <button id="more" type="button" hidden>Show more</button>
+    </section>
+  </aside>
+  <div id="map" aria-label="Map"></div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+{
+const VALHALLA = 'https://valhalla1.openstreetmap.de';
+const OVERPASS = ['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
+const EXACT_MAX = 200;   // how many results get an exact travel time
+const BATCH = 40;        // targets per matrix request (public server limit)
+const PAGE = 100;
+
+const CATS = [
+  {id:'pool', label:'Swimming pools', one:'swimming pool', q:['nwr["leisure"="swimming_pool"]["name"]','nwr["leisure"="sports_centre"]["sport"~"swimming"]','nwr["leisure"="water_park"]']},
+  {id:'restaurant', label:'Restaurants', one:'restaurant', q:['nwr["amenity"="restaurant"]']},
+  {id:'cafe', label:'Cafés', one:'café', q:['nwr["amenity"="cafe"]']},
+  {id:'fastfood', label:'Fast food', one:'fast food place', q:['nwr["amenity"="fast_food"]']},
+  {id:'supermarket', label:'Supermarkets', one:'supermarket', q:['nwr["shop"="supermarket"]']},
+  {id:'pharmacy', label:'Pharmacies', one:'pharmacy', plural:'pharmacies', q:['nwr["amenity"="pharmacy"]']},
+  {id:'gym', label:'Gyms', one:'gym', q:['nwr["leisure"="fitness_centre"]']},
+  {id:'park', label:'Parks', one:'park', q:['nwr["leisure"="park"]["name"]']},
+  {id:'playground', label:'Playgrounds', one:'playground', q:['nwr["leisure"="playground"]']},
+  {id:'fuel', label:'Petrol stations', one:'petrol station', q:['nwr["amenity"="fuel"]']},
+  {id:'ev', label:'EV charging', one:'EV charger', q:['nwr["amenity"="charging_station"]']},
+  {id:'hospital', label:'Hospitals', one:'hospital', q:['nwr["amenity"="hospital"]']},
+  {id:'school', label:'Schools', one:'school', q:['nwr["amenity"="school"]']},
+  {id:'atm', label:'ATMs', one:'ATM', q:['nwr["amenity"="atm"]']},
+];
+const MODES = [
+  {id:'auto', label:'Car', word:'drive', g:'driving', a:'d', maxMin:120, maxKm:100},
+  {id:'pedestrian', label:'Walk', word:'walk', g:'walking', a:'w', maxMin:120, maxKm:15},
+  {id:'bicycle', label:'Bike', word:'cycle', g:'bicycling', a:'', maxMin:120, maxKm:50},
+];
+const UNITS = [{id:'min', label:'minutes'}, {id:'km', label:'km by road'}];
+
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem('reach-search') || '{}'); } catch (e) {}
+const st = {cat: saved.cat || 'restaurant', mode: saved.mode || 'pedestrian', unit: saved.unit || 'km', amount: saved.amount ?? 1, origin: saved.origin || null, custom: saved.custom || ''};
+function save() { try { localStorage.setItem('reach-search', JSON.stringify(st)); } catch (e) {} }
+
+// ---------- Map ----------
+const map = L.map('map', {preferCanvas: true, zoomControl: true});
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors · Routing <a href="https://valhalla.github.io/valhalla/">Valhalla</a> (FOSSGIS)'}).addTo(map);
+const renderer = L.canvas({padding: .5});
+const areaLayer = L.layerGroup().addTo(map);
+const pinLayer = L.layerGroup().addTo(map);
+let originMarker = null;
+if (st.origin) map.setView([st.origin.lat, st.origin.lon], 14); else map.setView([25, 10], 2);
+
+function setOrigin(lat, lon, label) {
+  st.origin = {lat: +lat, lon: +lon, label: label || `${(+lat).toFixed(5)}, ${(+lon).toFixed(5)}`};
+  if (originMarker) originMarker.remove();
+  originMarker = L.circleMarker([lat, lon], {radius: 9, color: '#fff', weight: 3, fillColor: '#101418', fillOpacity: 1, renderer}).addTo(map).bindTooltip('Start');
+  $('originTxt').textContent = 'Starting from: ' + st.origin.label;
+  save();
+}
+if (st.origin) setOrigin(st.origin.lat, st.origin.lon, st.origin.label);
+map.on('click', e => { setOrigin(e.latlng.lat, e.latlng.lng); });
+
+// ---------- Controls ----------
+function seg(el, items, key, onChange) {
+  el.innerHTML = items.map(i => `<button type="button" data-id="${i.id}">${esc(i.label)}</button>`).join('');
+  const sync = () => el.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', b.dataset.id === st[key]));
+  el.addEventListener('click', e => { const b = e.target.closest('button'); if (!b) return; st[key] = b.dataset.id; if (key === 'cat') { st.custom = ''; $('custom').value = ''; } sync(); onChange && onChange(); save(); });
+  sync();
+  return sync;
+}
+const syncCats = seg($('cats'), CATS, 'cat');
+seg($('modes'), MODES, 'mode', hint);
+seg($('units'), UNITS, 'unit', hint);
+$('amount').value = st.amount;
+$('custom').value = st.custom;
+$('custom').addEventListener('input', () => {
+  st.custom = $('custom').value.trim();
+  if (st.custom) { st.cat = ''; } else if (!st.cat) { st.cat = 'restaurant'; }
+  syncCats(); save();
+});
+$('amount').addEventListener('input', () => { st.amount = parseFloat($('amount').value); save(); });
+function hint() {
+  const m = MODES.find(x => x.id === st.mode);
+  $('limitHint').textContent = st.unit === 'min' ? `Up to ${m.maxMin} minutes.` : `Up to ${m.maxKm} km.`;
+}
+hint();
+
+$('locate').addEventListener('click', () => {
+  if (!navigator.geolocation) return status('Your browser does not share location. Tap the map instead.', true);
+  status('Finding your location…');
+  navigator.geolocation.getCurrentPosition(p => {
+    setOrigin(p.coords.latitude, p.coords.longitude, 'your location');
+    map.setView([p.coords.latitude, p.coords.longitude], 14);
+    status('');
+  }, err => status('Could not get your location (' + err.message + '). Search an address or tap the map.', true), {enableHighAccuracy: true, timeout: 15000});
+});
+
+let addrTimer;
+$('addr').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); geocode(); } });
+$('addr').addEventListener('input', () => { clearTimeout(addrTimer); addrTimer = setTimeout(geocode, 700); });
+async function geocode() {
+  const q = $('addr').value.trim();
+  const box = $('addrResults');
+  if (q.length < 3) { box.innerHTML = ''; return; }
+  try {
+    const r = await fetch(`${NOMINATIM}?format=json&limit=5&q=${encodeURIComponent(q)}`, {headers: {'Accept': 'application/json'}});
+    const data = await r.json();
+    box.innerHTML = data.length ? data.map((d, i) => `<button type="button" data-i="${i}">${esc(d.display_name)}</button>`).join('') : '<p class="hint">No matches.</p>';
+    box.onclick = e => {
+      const b = e.target.closest('button'); if (!b) return;
+      const d = data[+b.dataset.i];
+      setOrigin(d.lat, d.lon, d.display_name.split(',').slice(0, 2).join(','));
+      map.setView([d.lat, d.lon], 14);
+      box.innerHTML = '';
+      $('addr').value = '';
+    };
+  } catch (e) { box.innerHTML = '<p class="hint">Address search is unavailable right now.</p>'; }
+}
+
+function status(msg, err) { $('status').textContent = msg; $('status').className = err ? 'err' : ''; }
+
+// ---------- Geometry ----------
+function inRing(lon, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if (((yi > lat) !== (yj > lat)) && (lon < (xj - xi) * (lat - yi) / (yj - yi) + xi)) inside = !inside;
+  }
+  return inside;
+}
+function polygonsOf(fc) {
+  const out = [];
+  for (const f of fc.features || []) {
+    const g = f.geometry; if (!g) continue;
+    if (g.type === 'Polygon') out.push(g.coordinates);
+    else if (g.type === 'MultiPolygon') out.push(...g.coordinates);
+  }
+  return out;
+}
+function inArea(lon, lat, polys) {
+  return polys.some(p => inRing(lon, lat, p[0]) && !p.slice(1).some(h => inRing(lon, lat, h)));
+}
+function ringArea(r) { let a = 0; for (let i = 0, j = r.length - 1; i < r.length; j = i++) a += (r[j][0] + r[i][0]) * (r[j][1] - r[i][1]); return Math.abs(a / 2); }
+function overpassPoly(polys) {
+  const ring = polys.map(p => p[0]).sort((a, b) => ringArea(b) - ringArea(a))[0];
+  const step = Math.max(1, Math.ceil(ring.length / 250));
+  const pts = ring.filter((_, i) => i % step === 0);
+  return pts.map(([lon, lat]) => `${lat.toFixed(5)} ${lon.toFixed(5)}`).join(' ');
+}
+function haversine(a, b) {
+  const R = 6371, t = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * t, dLon = (b.lon - a.lon) * t;
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * t) * Math.cos(b.lat * t) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// ---------- Services ----------
+async function valhalla(path, body) {
+  const r = await fetch(`${VALHALLA}/${path}?json=${encodeURIComponent(JSON.stringify(body))}`);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok || data.error) throw new Error(data.error || `routing service error ${r.status}`);
+  return data;
+}
+async function overpass(query) {
+  let last;
+  for (const url of OVERPASS) {
+    try {
+      const r = await fetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(query), headers: {'Content-Type': 'application/x-www-form-urlencoded'}});
+      if (r.ok) return await r.json();
+      last = new Error(r.status === 429 ? 'the places service is busy, try again in a minute' : `places service error ${r.status}`);
+    } catch (e) { last = e; }
+  }
+  throw last;
+}
+function tagQuery(text) {
+  const clean = s => s.replace(/["\\]/g, '');
+  const m = text.match(/^([\w:]+)\s*=\s*(.+)$/);
+  if (m) return [`nwr["${clean(m[1])}"="${clean(m[2].trim())}"]`];
+  const rx = clean(text).replace(/[.*+?^${}()|[\]]/g, '\\\\$&');
+  return [`nwr["name"~"${rx}",i]`, `nwr["brand"~"${rx}",i]`];
+}
+function kindOf(t) {
+  const v = t.amenity || t.leisure || t.shop || t.tourism || t.sport || '';
+  return v.replace(/_/g, ' ');
+}
+
+// ---------- Search ----------
+let runId = 0, results = [], shown = 0, ctx = null;
+$('f').addEventListener('submit', e => { e.preventDefault(); search(); });
+
+async function search() {
+  const id = ++runId;
+  const mode = MODES.find(m => m.id === st.mode);
+  const amount = parseFloat($('amount').value);
+  if (!st.origin) return status('Set a starting point first: search an address, use your location, or tap the map.', true);
+  const max = st.unit === 'min' ? mode.maxMin : mode.maxKm;
+  if (!(amount > 0) || amount > max) return status(`Enter a value between 0.1 and ${max} ${st.unit === 'min' ? 'minutes' : 'km'}.`, true);
+  const cat = CATS.find(c => c.id === st.cat);
+  const custom = st.custom;
+  if (!cat && !custom) return status('Pick what you are looking for.', true);
+
+  $('go').disabled = true;
+  $('summary').innerHTML = ''; $('list').innerHTML = ''; $('more').hidden = true;
+  areaLayer.clearLayers(); pinLayer.clearLayers();
+  results = []; shown = 0;
+  const o = st.origin;
+  ctx = {mode, amount, unit: st.unit, cat, custom, o};
+  try {
+    status('Step 1 of 3 · Working out where you can reach…');
+    const contour = st.unit === 'min' ? {time: amount} : {distance: amount};
+    const iso = await valhalla('isochrone', {locations: [{lat: o.lat, lon: o.lon}], costing: mode.id, contours: [contour], polygons: true, denoise: 0.3, generalize: 20});
+    if (id !== runId) return;
+    const polys = polygonsOf(iso);
+    if (!polys.length) throw new Error('no reachable area was found from this point; try a spot on or near a road');
+    const area = L.geoJSON(iso, {style: {color: '#2f6fde', weight: 2, fillColor: '#2f6fde', fillOpacity: .12}}).addTo(areaLayer);
+    map.fitBounds(area.getBounds(), {padding: [20, 20]});
+
+    status('Step 2 of 3 · Finding places inside that area…');
+    const poly = overpassPoly(polys);
+    const qs = cat ? cat.q : tagQuery(custom);
+    const query = `[out:json][timeout:90];(${qs.map(s => `${s}(poly:"${poly}");`).join('')});out center tags qt;`;
+    const data = await overpass(query);
+    if (id !== runId) return;
+
+    const seen = new Set(), byName = new Map();
+    for (const el of data.elements || []) {
+      const lat = el.lat ?? el.center?.lat, lon = el.lon ?? el.center?.lon;
+      if (lat == null || lon == null) continue;
+      const key = el.type + el.id; if (seen.has(key)) continue; seen.add(key);
+      if (!inArea(lon, lat, polys)) continue;
+      const t = el.tags || {};
+      const item = {lat, lon, name: t.name || t.brand || '', kind: kindOf(t), tags: t, crow: haversine(o, {lat, lon}), time: null, dist: null};
+      // drop duplicates: same name within 200 m (e.g. a pool inside a sports centre)
+      if (item.name) {
+        const k = item.name.toLowerCase();
+        const near = (byName.get(k) || []).some(p => haversine(p, item) < 0.2);
+        if (near) continue;
+        byName.set(k, [...(byName.get(k) || []), item]);
+      }
+      results.push(item);
+    }
+    results.sort((a, b) => a.crow - b.crow);
+    drawPins();
+    renderSummary(false);
+    renderList(true);
+
+    if (results.length) {
+      const exact = results.slice(0, EXACT_MAX);
+      for (let i = 0; i < exact.length; i += BATCH) {
+        if (id !== runId) return;
+        status(`Step 3 of 3 · Calculating exact ${mode.word} times (${Math.min(i + BATCH, exact.length)} of ${exact.length})…`);
+        const chunk = exact.slice(i, i + BATCH);
+        try {
+          const m = await valhalla('sources_to_targets', {sources: [{lat: o.lat, lon: o.lon}], targets: chunk.map(p => ({lat: p.lat, lon: p.lon})), costing: mode.id});
+          (m.sources_to_targets?.[0] || []).forEach((c, j) => { if (c && chunk[j]) { chunk[j].time = c.time; chunk[j].dist = c.distance; } });
+        } catch (e) { console.warn('matrix batch failed', e); }
+        if (id !== runId) return;
+        if (i + BATCH < exact.length) await sleep(1100); // be polite to the free server
+      }
+      results.sort((a, b) => (a.time ?? 1e12) - (b.time ?? 1e12) || a.crow - b.crow);
+      renderSummary(true);
+      renderList(true);
+    }
+    status('');
+  } catch (e) {
+    if (id === runId) status('Search failed: ' + e.message + '.', true);
+  } finally {
+    if (id === runId) $('go').disabled = false;
+  }
+}
+
+function fmtTime(s) { if (s == null) return ''; const m = Math.round(s / 60); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${m % 60} min`; }
+function fmtKm(k) { return k < 1 ? `${Math.round(k * 1000)} m` : `${k.toFixed(k < 10 ? 1 : 0)} km`; }
+
+function renderSummary(done) {
+  const {mode, amount, unit, cat, custom} = ctx;
+  const n = results.length;
+  const what = cat ? (n === 1 ? cat.one : (cat.plural || cat.one + 's')) : `places matching “${custom}”`;
+  const limit = unit === 'min' ? `${amount} min ${mode.word}` : `${amount} km ${mode.word} by road`;
+  let note = '';
+  if (!done && n) note = 'Calculating exact travel times…';
+  if (done && n > EXACT_MAX) note = `All ${n} are inside the area. Exact times are shown for the nearest ${EXACT_MAX}.`;
+  $('summary').innerHTML = `<span class="count">${n}</span><div class="sumtxt">${esc(what)} within ${esc(limit)}</div>${note ? `<div class="note">${esc(note)}</div>` : ''}<div class="note">Place data from OpenStreetMap, so coverage varies by area.</div>`;
+}
+
+function links(p) {
+  const {o, mode} = ctx;
+  const g = `https://www.google.com/maps/dir/?api=1&origin=${o.lat},${o.lon}&destination=${p.lat},${p.lon}&travelmode=${mode.g}`;
+  const a = `https://maps.apple.com/?saddr=${o.lat},${o.lon}&daddr=${p.lat},${p.lon}${mode.a ? '&dirflg=' + mode.a : ''}`;
+  return `<a href="${esc(g)}" target="_blank" rel="noopener">Google Maps</a><a href="${esc(a)}" target="_blank" rel="noopener">Apple Maps</a>`;
+}
+function label(p) { return p.name || (p.kind ? p.kind[0].toUpperCase() + p.kind.slice(1) : 'Unnamed place'); }
+function travel(p) { return p.time != null ? `${fmtTime(p.time)} · ${fmtKm(p.dist)}` : `${fmtKm(p.crow)} straight line`; }
+
+const markers = [];
+function drawPins() {
+  pinLayer.clearLayers(); markers.length = 0;
+  results.forEach((p, i) => {
+    const m = L.circleMarker([p.lat, p.lon], {radius: 6, color: '#fff', weight: 1.5, fillColor: '#e5484d', fillOpacity: .95, renderer});
+    m.bindPopup(() => `<b>${esc(label(p))}</b><br>${esc(p.kind)}<br>${esc(travel(p))}<div class="links">${links(p)}</div>`);
+    m.addTo(pinLayer); p.marker = m;
+  });
+}
+function renderList(reset) {
+  if (reset) { $('list').innerHTML = ''; shown = 0; }
+  const next = results.slice(shown, shown + PAGE);
+  $('list').insertAdjacentHTML('beforeend', next.map((p, k) => `<li data-i="${shown + k}"><span class="tm">${esc(p.time != null ? fmtTime(p.time) : '')}</span><div class="nm">${esc(label(p))}</div><div class="meta">${esc([p.name ? p.kind : '', p.time != null ? fmtKm(p.dist) + ' by road' : fmtKm(p.crow) + ' straight line'].filter(Boolean).join(' · '))}</div><div class="links">${links(p)}</div></li>`).join(''));
+  shown += next.length;
+  $('more').hidden = shown >= results.length;
+  $('more').textContent = `Show more (${results.length - shown} left)`;
+}
+$('more').addEventListener('click', () => renderList(false));
+$('list').addEventListener('click', e => {
+  if (e.target.closest('a')) return;
+  const li = e.target.closest('li'); if (!li) return;
+  const p = results[+li.dataset.i];
+  map.setView([p.lat, p.lon], Math.max(map.getZoom(), 15));
+  p.marker.openPopup();
+  if (window.matchMedia('(max-width:800px)').matches) window.scrollTo({top: 0, behavior: 'smooth'});
+});
+}
+</script>
+</body>
+</html>

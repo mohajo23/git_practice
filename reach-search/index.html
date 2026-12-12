@@ -120,7 +120,7 @@ button:disabled{opacity:.5;cursor:default}
 <script>
 {
 const VALHALLA = 'https://valhalla1.openstreetmap.de';
-const OVERPASS = ['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://maps.mail.ru/osm/tools/overpass/api/interpreter'];
+const OVERPASS = ['https://maps.mail.ru/osm/tools/overpass/api/interpreter','https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter'];
 const NOMINATIM = 'https://nominatim.openstreetmap.org/search';
 const EXACT_MAX = 200;   // how many results get an exact travel time
 const BATCH = 40;        // targets per matrix request (public server limit)
@@ -285,16 +285,29 @@ async function valhalla(path, body) {
   if (!r.ok || data.error) throw new Error(data.error || `routing service error ${r.status}`);
   return data;
 }
-async function overpass(query) {
+async function overpass(query, onWait) {
   let last;
-  for (const url of OVERPASS) {
-    try {
-      const r = await tfetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(query), headers: {'Content-Type': 'application/x-www-form-urlencoded'}}, 25000);
-      if (r.ok) return await r.json();
-      last = new Error(r.status === 429 ? 'the places service is busy, try again in a minute' : `places service error ${r.status}`);
-    } catch (e) { last = e; }
-  }
-  throw new Error((last && last.message || 'places service failed') + ' (the free OpenStreetMap servers are busy; try again, or switch to Google)');
+  const t0 = Date.now();
+  const tick = setInterval(() => onWait && onWait(Math.round((Date.now() - t0) / 1000)), 1000);
+  try {
+    for (const url of OVERPASS) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const r = await tfetch(url, {method: 'POST', body: 'data=' + encodeURIComponent(query), headers: {'Content-Type': 'application/x-www-form-urlencoded'}}, 75000);
+          if (r.ok) {
+            const d = await r.json().catch(() => null);
+            if (d && Array.isArray(d.elements)) return d;
+            last = new Error('the places server sent a bad answer');
+            break;
+          }
+          last = new Error(`places server error ${r.status}`);
+          if (r.status !== 429 && r.status !== 504) break;   // busy: wait and retry the same server
+          await sleep(3000 * (attempt + 1));
+        } catch (e) { last = e; break; }
+      }
+    }
+  } finally { clearInterval(tick); }
+  throw new Error((last && last.message || 'places service failed') + '. The free OpenStreetMap servers are overloaded right now; try again in a minute, or switch to Google');
 }
 async function google(url, body, mask) {
   const r = await tfetch(url, {method: 'POST', body: JSON.stringify(body), headers: {'Content-Type': 'application/json', 'X-Goog-Api-Key': st.gkey, 'X-Goog-FieldMask': mask}}, 30000);
@@ -386,8 +399,8 @@ async function search() {
       const bb = L.geoJSON(iso).getBounds();
       const bbox = [bb.getSouth(), bb.getWest(), bb.getNorth(), bb.getEast()].map(v => v.toFixed(5)).join(',');
       const qs = cat ? cat.q : tagQuery(custom);
-      const query = `[out:json][timeout:60][bbox:${bbox}];(${qs.map(s => s + ';').join('')});out center tags qt;`;
-      const data = await overpass(query);
+      const query = `[out:json][timeout:70][bbox:${bbox}];(${qs.map(s => s + ';').join('')});out center tags qt;`;
+      const data = await overpass(query, sec => { if (id === runId) status(`Step 2 of 3 · Finding places inside that area… ${sec}s (big areas can take up to a minute)`); });
       for (const el of data.elements || []) {
         const t = el.tags || {};
         raw.push({lat: el.lat ?? el.center?.lat, lon: el.lon ?? el.center?.lon, name: t.name || t.brand || '', kind: kindOf(t), key: el.type + el.id});
@@ -415,6 +428,7 @@ async function search() {
     drawPins();
     renderSummary(false);
     renderList(true);
+    if (window.matchMedia('(max-width:800px)').matches) $('summary').scrollIntoView({behavior: 'smooth', block: 'start'});
 
     if (results.length && useGoogle) {
       const G = 200, limit = st.unit === 'min' ? amount * 60 : amount * 1000;

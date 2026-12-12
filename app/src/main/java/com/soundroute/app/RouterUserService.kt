@@ -38,11 +38,12 @@ class RouterUserService : IRouterService.Stub {
     private val bridgeLog = mutableListOf<String>()
     @Volatile private var lastStatus = "Starting"
 
-    private val reapply = Runnable { synchronized(this) { applyInternal() } }
+    private val reapply = Runnable { synchronized(this) { applyInternal(force = false) } }
+    private var appliedSignature = ""
 
     private val deviceCallback = object : AudioDeviceCallback() {
-        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = schedule()
-        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = schedule()
+        override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { if (added.any(::relevant)) schedule() }
+        override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) { if (removed.any(::relevant)) schedule() }
     }
 
     constructor() : super() {
@@ -88,12 +89,24 @@ class RouterUserService : IRouterService.Stub {
     /** A context whose package matches our uid, so attribution checks pass. */
     private fun resolveContext(given: Context?): Context? {
         val base = given ?: systemContext() ?: return null
-        return when (Process.myUid()) {
-            SHELL_UID -> try { base.createPackageContext("com.android.shell", 0) } catch (t: Throwable) { base }
-            ROOT_UID -> systemContext() ?: base
-            else -> base
+        val pkg = when (Process.myUid()) {
+            SHELL_UID -> "com.android.shell"
+            ROOT_UID -> "root"
+            else -> return base
+        }
+        val inner = try { base.createPackageContext(pkg, 0) } catch (_: Throwable) { base }
+        return object : android.content.ContextWrapper(inner) {
+            override fun getOpPackageName(): String = pkg
+            override fun getPackageName(): String = pkg
+            override fun getAttributionSource(): android.content.AttributionSource =
+                android.content.AttributionSource.Builder(Process.myUid()).setPackageName(pkg).build()
+            override fun getApplicationContext(): Context = this
         }
     }
+
+    /** Ignore the virtual remote-submix devices our own capture mixes create. */
+    private fun relevant(d: AudioDeviceInfo) = d.isSink &&
+        (d.type in BT_TYPES || d.type in WIRED_TYPES || d.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
 
     private fun schedule() {
         val h = handler ?: return
@@ -109,7 +122,7 @@ class RouterUserService : IRouterService.Stub {
         } else {
             rulesJson = json
         }
-        applyInternal()
+        applyInternal(force = true)
         lastStatus
     }
 
@@ -226,7 +239,7 @@ class RouterUserService : IRouterService.Stub {
 
     // ---- routing -----------------------------------------------------------
 
-    private fun applyInternal() {
+    private fun applyInternal(force: Boolean) {
         val am = audioManager ?: return
         val ctx = context ?: return
         try {
@@ -252,6 +265,9 @@ class RouterUserService : IRouterService.Stub {
                 }
             }
 
+            val signature = groups.entries.joinToString(";") { (id, g) -> "$id:${g.second.sorted()}" }
+            if (!force && signature == appliedSignature && (policy != null || groups.isEmpty())) return
+            appliedSignature = signature
             unregister()
             if (groups.isNotEmpty()) {
                 val code = register(ctx, am, groups.values.toList())
@@ -334,8 +350,9 @@ class RouterUserService : IRouterService.Stub {
             bridgeLog.clear()
             for ((mix, device) in loopbackMixes) {
                 try {
-                    val rec = policyCls.getMethod("createAudioRecordSink", mixCls).invoke(newPolicy, mix) as AudioRecord
-                    bridges += Bridge(rec, device).also { it.start() }
+                    val rec = policyCls.getMethod("createAudioRecordSink", mixCls).invoke(newPolicy, mix) as AudioRecord?
+                        ?: error("Android returned no capture stream")
+                    bridges += Bridge(rec, device, ctx).also { it.start() }
                     bridgeLog += "bridge -> ${device.productName} (${device.type}) started"
                 } catch (t: Throwable) {
                     val c = t.cause ?: t
@@ -398,7 +415,11 @@ class RouterUserService : IRouterService.Stub {
 }
 
 /** Copies a captured app's audio to an AudioTrack on its own low-latency stream. */
-private class Bridge(private val record: AudioRecord, private val device: AudioDeviceInfo) : Thread("SoundRouteBridge") {
+private class Bridge(
+    private val record: AudioRecord,
+    private val device: AudioDeviceInfo,
+    private val ctx: Context,
+) : Thread("SoundRouteBridge") {
     @Volatile private var running = true
     @Volatile private var info = "starting"
     @Volatile private var frames = 0L
@@ -419,21 +440,32 @@ private class Bridge(private val record: AudioRecord, private val device: AudioD
             val outMask = if (fmt.channelCount == 1) AudioFormat.CHANNEL_OUT_MONO else AudioFormat.CHANNEL_OUT_STEREO
             val enc = AudioFormat.ENCODING_PCM_16BIT
             val minBuf = AudioTrack.getMinBufferSize(rate, outMask, enc)
-            val t = AudioTrack.Builder()
-                .setAudioAttributes(AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build())
-                .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(outMask).setEncoding(enc).build())
-                .setBufferSizeInBytes(minBuf * 2)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .build()
+            fun build(lowLatency: Boolean, withCtx: Boolean): AudioTrack {
+                val b = AudioTrack.Builder()
+                    .setAudioAttributes(AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build())
+                    .setAudioFormat(AudioFormat.Builder().setSampleRate(rate).setChannelMask(outMask).setEncoding(enc).build())
+                    .setBufferSizeInBytes(minBuf * 4)
+                    .setTransferMode(AudioTrack.MODE_STREAM)
+                if (lowLatency) b.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                if (withCtx && android.os.Build.VERSION.SDK_INT >= 34) b.setContext(ctx)
+                return b.build()
+            }
+            var mode = ""
+            var t: AudioTrack? = null
+            val errors = mutableListOf<String>()
+            for ((ll, wc) in listOf(true to true, true to false, false to true, false to false)) {
+                try { t = build(ll, wc); mode = (if (ll) "low-latency" else "normal") + (if (wc) "+ctx" else ""); break }
+                catch (e: Throwable) { errors += "${if (ll) "LL" else "N"}${if (wc) "c" else ""}: ${e.message}" }
+            }
+            if (t == null) error("Cannot create AudioTrack (${errors.joinToString("; ")})")
             track = t
             t.setPreferredDevice(device)
             record.startRecording()
             t.play()
-            info = "running ${rate}Hz ch=${fmt.channelCount} -> ${device.productName}"
+            info = "running $mode ${rate}Hz ch=${fmt.channelCount} -> ${device.productName}"
             val buf = ByteArray(maxOf(minBuf, 3840))
             while (running) {
                 val n = record.read(buf, 0, buf.size)

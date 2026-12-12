@@ -12,6 +12,7 @@ import android.os.Looper
 import android.os.Process
 import android.util.Log
 import org.json.JSONArray
+import org.json.JSONObject
 import org.lsposed.hiddenapibypass.HiddenApiBypass
 
 /**
@@ -27,6 +28,7 @@ class RouterUserService : IRouterService.Stub {
     private var handler: Handler? = null
     private var policy: Any? = null
     private var rulesJson = "[]"
+    private var mixStatus = ""
     @Volatile private var lastStatus = "Starting"
 
     private val reapply = Runnable { synchronized(this) { applyInternal() } }
@@ -93,9 +95,45 @@ class RouterUserService : IRouterService.Stub {
     }
 
     override fun applyRules(json: String): String = synchronized(this) {
-        rulesJson = json
+        if (json.trimStart().startsWith("{")) {
+            val o = JSONObject(json)
+            rulesJson = o.optJSONArray("rules")?.toString() ?: "[]"
+            mixStatus = updateFocus(o.optJSONArray("mix"), o.optJSONArray("unmix"))
+        } else {
+            rulesJson = json
+        }
         applyInternal()
         lastStatus
+    }
+
+    /**
+     * Denying TAKE_AUDIO_FOCUS means the app can still play, but it no longer
+     * tells the app that's already playing to pause. That's what lets two
+     * sounds play at once.
+     */
+    private fun updateFocus(mix: JSONArray?, unmix: JSONArray?): String {
+        val ok = mutableListOf<String>()
+        val failed = mutableListOf<String>()
+        if (unmix != null) for (i in 0 until unmix.length()) appops(unmix.getString(i), "default")
+        if (mix != null) for (i in 0 until mix.length()) {
+            val pkg = mix.getString(i)
+            if (appops(pkg, "ignore")) ok += pkg else failed += pkg
+        }
+        return buildString {
+            if (ok.isNotEmpty()) append("Plays alongside other apps: ${ok.size} app(s)")
+            if (failed.isNotEmpty()) append("\n⚠ Could not change audio focus for: ${failed.joinToString()}")
+        }
+    }
+
+    private fun appops(pkg: String, mode: String): Boolean = try {
+        val p = ProcessBuilder("cmd", "appops", "set", pkg, "TAKE_AUDIO_FOCUS", mode)
+            .redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        val code = p.waitFor()
+        if (code != 0) Log.w(TAG, "appops $pkg $mode -> $code $out")
+        code == 0
+    } catch (t: Throwable) {
+        Log.w(TAG, "appops", t); false
     }
 
     override fun status(): String = lastStatus
@@ -123,7 +161,9 @@ class RouterUserService : IRouterService.Stub {
                 val device = outputs.firstOrNull {
                     matches(it, r.optString("type"), r.optString("address"), target)
                 }
-                if (device == null) {
+                if (r.optString("type") == "none") {
+                    lines += "• $label → normal output (plays alongside)"
+                } else if (device == null) {
                     lines += "• $label → $target  (not connected, using normal output)"
                 } else {
                     groups.getOrPut(device.id) { device to mutableListOf() }.second += r.getInt("uid")
@@ -136,6 +176,7 @@ class RouterUserService : IRouterService.Stub {
                 val code = register(ctx, am, groups.values.toList())
                 if (code != 0) lines.add(0, "⚠ Android rejected the routing policy (code $code)")
             }
+            if (mixStatus.isNotEmpty()) lines += mixStatus
             lastStatus = if (lines.isEmpty()) "No active rules" else lines.joinToString("\n")
         } catch (t: Throwable) {
             Log.e(TAG, "apply failed", t)
@@ -146,6 +187,7 @@ class RouterUserService : IRouterService.Stub {
 
     private fun matches(d: AudioDeviceInfo, type: String, address: String, name: String): Boolean =
         when (type) {
+            "none" -> false
             "speaker" -> d.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
             "wired" -> d.type in WIRED_TYPES
             "bt" -> d.type in BT_TYPES && (

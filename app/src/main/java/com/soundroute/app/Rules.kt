@@ -39,15 +39,32 @@ object RulesStore {
     fun setEnabled(ctx: Context, on: Boolean) =
         ctx.getSharedPreferences(PREFS, 0).edit().putBoolean("enabled", on).apply()
 
+    /** Let ruled apps play without pausing other apps (default on). */
+    fun isMixing(ctx: Context) = ctx.getSharedPreferences(PREFS, 0).getBoolean("mix", true)
+    fun setMixing(ctx: Context, on: Boolean) =
+        ctx.getSharedPreferences(PREFS, 0).edit().putBoolean("mix", on).apply()
+
+    /** Every package we ever changed the audio-focus setting of, so we can undo it. */
+    private fun managed(ctx: Context): MutableSet<String> =
+        ctx.getSharedPreferences(PREFS, 0).getStringSet("managed", emptySet())!!.toMutableSet()
+
     /** JSON sent to the router; uids are looked up fresh so reinstalls keep working. */
     fun routerJson(ctx: Context): String {
         val arr = JSONArray()
-        if (!isEnabled(ctx)) return arr.toString()
-        for (r in load(ctx)) {
+        val mix = JSONArray()
+        val enabled = isEnabled(ctx)
+        val mixing = enabled && isMixing(ctx)
+        val mixPkgs = mutableSetOf<String>()
+        if (enabled) for (r in load(ctx)) {
             val uid = try { ctx.packageManager.getApplicationInfo(r.pkg, 0).uid } catch (_: Exception) { continue }
-            arr.put(JSONObject().put("uid", uid).put("label", r.label).put("type", r.type)
+            arr.put(JSONObject().put("uid", uid).put("pkg", r.pkg).put("label", r.label).put("type", r.type)
                 .put("address", r.address).put("name", r.name))
+            if (mixing) { mix.put(r.pkg); mixPkgs += r.pkg }
         }
-        return arr.toString()
+        val all = managed(ctx).apply { addAll(mixPkgs) }
+        ctx.getSharedPreferences(PREFS, 0).edit().putStringSet("managed", all).apply()
+        val unmix = JSONArray()
+        (all - mixPkgs).forEach { unmix.put(it) }
+        return JSONObject().put("rules", arr).put("mix", mix).put("unmix", unmix).toString()
     }
 }

@@ -108,6 +108,14 @@ class MainActivity : Activity() {
             }
         }
         root.addView(enabledSwitch)
+        root.addView(Switch(this).apply {
+            text = "Play at the same time as other apps (don't pause each other)"
+            isChecked = RulesStore.isMixing(this@MainActivity)
+            setOnCheckedChangeListener { _, on ->
+                RulesStore.setMixing(this@MainActivity, on)
+                Router.push()
+            }
+        })
         rulesBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         root.addView(rulesBox)
         root.addView(Button(this).apply {
@@ -147,7 +155,7 @@ class MainActivity : Activity() {
         val rules = RulesStore.load(this)
         if (rules.isEmpty()) {
             rulesBox.addView(TextView(this).apply {
-                text = "No rules yet. Example: Spotify → your Bluetooth headset, YouTube → Phone speaker."
+                text = "No rules yet. Example: Spotify → your Bluetooth headset, YouTube → Phone speaker. After changing rules, pause and play again in those apps."
                 setPadding(0, dp(8), 0, dp(8))
             })
         }
@@ -220,6 +228,7 @@ class MainActivity : Activity() {
         val items = mutableListOf(
             OutputItem("speaker", "", "Phone speaker", "📱 Phone speaker"),
             OutputItem("wired", "", "Wired / USB headphones", "🎧 Wired or USB headphones"),
+            OutputItem("none", "", "Normal output", "🔀 Normal output (only stop it pausing other apps)"),
         )
         val seen = mutableSetOf<String>()
         val canBt = Build.VERSION.SDK_INT < 31 ||

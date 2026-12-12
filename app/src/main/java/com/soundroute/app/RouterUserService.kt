@@ -29,6 +29,8 @@ class RouterUserService : IRouterService.Stub {
     private var policy: Any? = null
     private var rulesJson = "[]"
     private var mixStatus = ""
+    private var lastRegister = "not attempted"
+    private val affinityLog = mutableListOf<String>()
     @Volatile private var lastStatus = "Starting"
 
     private val reapply = Runnable { synchronized(this) { applyInternal() } }
@@ -138,6 +140,39 @@ class RouterUserService : IRouterService.Stub {
 
     override fun status(): String = lastStatus
 
+    override fun diagnostics(): String = buildString {
+        appendLine("SoundRoute diagnostics")
+        appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), ${Build.DISPLAY}")
+        appendLine("Router uid: ${Process.myUid()}, context pkg: ${context?.opPackageName}")
+        appendLine("Policy: $lastRegister, active=${policy != null}")
+        affinityLog.forEach { appendLine("Affinity: $it") }
+        appendLine("\n--- Status ---\n$lastStatus")
+        appendLine("\n--- Rules ---")
+        try {
+            val r = JSONArray(rulesJson)
+            for (i in 0 until r.length()) r.getJSONObject(i).let {
+                appendLine("${it.optString("label")} uid=${it.optInt("uid")} type=${it.optString("type")} name=${it.optString("name")} addr=${it.optString("address")}")
+            }
+        } catch (_: Throwable) { }
+        appendLine("\n--- Outputs seen by router ---")
+        audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.forEach {
+            appendLine("id=${it.id} type=${it.type} name=${it.productName} addr=${it.address}")
+        }
+        appendLine("\n--- dumpsys audio (policies) ---")
+        append(section(run("dumpsys", "audio"), Regex("(?i)audio ?polic|mix|affinit"), 60))
+        appendLine("\n--- dumpsys media.audio_policy (mixes) ---")
+        append(section(run("dumpsys", "media.audio_policy"), Regex("(?i)mix|uid|affinit|criteri"), 80))
+    }
+
+    private fun run(vararg cmd: String): String = try {
+        val p = ProcessBuilder(*cmd).redirectErrorStream(true).start()
+        val out = p.inputStream.bufferedReader().readText()
+        p.waitFor(); out
+    } catch (t: Throwable) { "failed: ${t.message}" }
+
+    private fun section(text: String, re: Regex, max: Int): String =
+        text.lineSequence().filter { re.containsMatchIn(it) }.take(max).joinToString("\n", postfix = "\n")
+
     override fun destroy() {
         synchronized(this) { unregister() }
         System.exit(0)
@@ -176,6 +211,7 @@ class RouterUserService : IRouterService.Stub {
                 val code = register(ctx, am, groups.values.toList())
                 if (code != 0) lines.add(0, "⚠ Android rejected the routing policy (code $code)")
             }
+            if (groups.isNotEmpty()) lines += "Routing policy: $lastRegister"
             if (mixStatus.isNotEmpty()) lines += mixStatus
             lastStatus = if (lines.isEmpty()) "No active rules" else lines.joinToString("\n")
         } catch (t: Throwable) {
@@ -234,7 +270,22 @@ class RouterUserService : IRouterService.Stub {
         val newPolicy = policyBuilderCls.getMethod("build").invoke(policyBuilder)
         val code = AudioManager::class.java.getMethod("registerAudioPolicy", policyCls)
             .invoke(am, newPolicy) as Int
-        if (code == 0) policy = newPolicy
+        lastRegister = "registerAudioPolicy -> $code (${groups.size} mix(es))"
+        affinityLog.clear()
+        if (code == 0) {
+            policy = newPolicy
+            // Also pin each app to its device; car audio uses this to keep zones apart.
+            for ((device, uids) in groups) for (uid in uids.distinct()) {
+                try {
+                    val ok = policyCls.getMethod("setUidDeviceAffinity", Int::class.javaPrimitiveType, List::class.java)
+                        .invoke(newPolicy, uid, listOf(device))
+                    affinityLog += "uid $uid -> ${device.productName} (${device.type}): $ok"
+                } catch (t: Throwable) {
+                    val c = t.cause ?: t
+                    affinityLog += "uid $uid affinity failed: ${c.javaClass.simpleName}: ${c.message}"
+                }
+            }
+        }
         return code
     }
 

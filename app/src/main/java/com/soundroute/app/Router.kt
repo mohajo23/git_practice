@@ -83,6 +83,15 @@ object Router {
         }
     }
 
+    fun diagnostics(cb: (String) -> Unit) {
+        val s = service
+        if (s == null) { cb("Router not connected.\n$status\nShizuku: ${describe(state())}"); return }
+        io.execute {
+            val text = try { s.diagnostics() } catch (t: Throwable) { "diagnostics failed: ${t.message}" }
+            main.post { cb(text) }
+        }
+    }
+
     fun shutdown() {
         try { Shizuku.unbindUserService(args, connection, true) } catch (_: Throwable) { }
         service = null

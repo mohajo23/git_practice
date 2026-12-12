@@ -8,4 +8,6 @@ interface IRouterService {
     String applyRules(String json) = 1;
 
     String status() = 2;
+
+    String diagnostics() = 3;
 }

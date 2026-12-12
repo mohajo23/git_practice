@@ -133,6 +133,10 @@ class MainActivity : Activity() {
                 setOnClickListener { Router.connectIfPossible() }
             })
             addView(Button(this@MainActivity).apply {
+                text = "Copy diagnostics"
+                setOnClickListener { copyDiagnostics() }
+            })
+            addView(Button(this@MainActivity).apply {
                 text = "Stop router"
                 setOnClickListener { Router.shutdown() }
             })
@@ -176,6 +180,22 @@ class MainActivity : Activity() {
                     }
                 })
             })
+        }
+    }
+
+    private fun copyDiagnostics() {
+        Router.diagnostics { text ->
+            val cm = getSystemService(android.content.ClipboardManager::class.java)
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("SoundRoute diagnostics", text))
+            AlertDialog.Builder(this)
+                .setTitle("Diagnostics copied")
+                .setMessage("Copied to clipboard. Paste it into your chat.\n\n" + text.take(1500))
+                .setPositiveButton("Share…") { _, _ ->
+                    startActivity(Intent.createChooser(
+                        Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text), "Share diagnostics"))
+                }
+                .setNegativeButton("Close", null)
+                .show()
         }
     }
 

@@ -142,6 +142,7 @@ class RouterUserService : IRouterService.Stub {
 
     override fun diagnostics(): String = buildString {
         appendLine("SoundRoute diagnostics")
+        appendLine(saveFullDumps())
         appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), ${Build.DISPLAY}")
         appendLine("Router uid: ${Process.myUid()}, context pkg: ${context?.opPackageName}")
         appendLine("Policy: $lastRegister, active=${policy != null}")
@@ -175,6 +176,21 @@ class RouterUserService : IRouterService.Stub {
             val now = run("getprop", prop).trim()
             appendLine("$prop -> ${if (now == v) "set to $v ✓" else "NOT changed (now '$now') $out"}")
         }
+    }
+
+    /** Full dumps go to Downloads so they can be attached as files. */
+    private fun saveFullDumps(): String {
+        val dir = "/sdcard/Download"
+        val files = listOf(
+            "SoundRoute-audio_policy.txt" to "dumpsys media.audio_policy",
+            "SoundRoute-audio.txt" to "dumpsys audio",
+            "SoundRoute-audioflinger.txt" to "dumpsys media.audio_flinger",
+            "SoundRoute-props.txt" to "getprop",
+        )
+        val saved = files.map { (name, cmd) ->
+            run("sh", "-c", "$cmd > $dir/$name 2>&1; ls -s $dir/$name").trim()
+        }
+        return "Full dumps saved to Downloads: " + saved.joinToString(" | ")
     }
 
     /** The "Outputs dump" part: shows each output stream, its device and active clients. */

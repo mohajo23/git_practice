@@ -29,17 +29,11 @@ class RouterUserService : IRouterService.Stub {
     private var context: Context? = null
     private var audioManager: AudioManager? = null
     private var handler: Handler? = null
-    private var policy: Any? = null
     private var rulesJson = "[]"
     private var mixStatus = ""
-    private var lastRegister = "not attempted"
-    private val affinityLog = mutableListOf<String>()
-    private val bridges = mutableListOf<Bridge>()
-    private val bridgeLog = mutableListOf<String>()
     @Volatile private var lastStatus = "Starting"
 
     private val reapply = Runnable { synchronized(this) { applyInternal(force = false) } }
-    private var appliedSignature = ""
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) { if (added.any(::relevant)) schedule() }
@@ -105,8 +99,12 @@ class RouterUserService : IRouterService.Stub {
     }
 
     /** Ignore the virtual remote-submix devices our own capture mixes create. */
-    private fun relevant(d: AudioDeviceInfo) = d.isSink &&
-        (d.type in BT_TYPES || d.type in WIRED_TYPES || d.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER)
+    private fun relevant(d: AudioDeviceInfo) = d.isSink && (
+        d.type in BT_TYPES || d.type in WIRED_TYPES || d.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ||
+            (d.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX &&
+                actives.values.none { a -> a.mixAddresses.any { d.address.contains(it) } } &&
+                actives.values.none { it.bridges.isNotEmpty() && it.mixAddresses.isEmpty() })
+        )
 
     private fun schedule() {
         val h = handler ?: return
@@ -163,10 +161,12 @@ class RouterUserService : IRouterService.Stub {
         appendLine(saveFullDumps())
         appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), ${Build.DISPLAY}")
         appendLine("Router uid: ${Process.myUid()}, context pkg: ${context?.opPackageName}")
-        appendLine("Policy: $lastRegister, active=${policy != null}")
-        affinityLog.forEach { appendLine("Affinity: $it") }
-        bridgeLog.forEach { appendLine("Bridge: $it") }
-        bridges.forEach { appendLine("Bridge state: ${it.state()}") }
+        appendLine("Active routes: ${actives.size}")
+        actives.values.forEach { a ->
+            appendLine("Route ${a.key} addrs=${a.mixAddresses}")
+            a.log.forEach { appendLine("  $it") }
+            a.bridges.forEach { appendLine("  Bridge state: ${it.state()}") }
+        }
         appendLine("\n--- Status ---\n$lastStatus")
         appendLine("\n--- Rules ---")
         try {
@@ -233,11 +233,26 @@ class RouterUserService : IRouterService.Stub {
         text.lineSequence().filter { re.containsMatchIn(it) }.take(max).joinToString("\n", postfix = "\n")
 
     override fun destroy() {
-        synchronized(this) { unregister() }
+        synchronized(this) { unregisterAll() }
         System.exit(0)
     }
 
     // ---- routing -----------------------------------------------------------
+
+    /**
+     * One registered AudioPolicy per (device, apps) group. Groups that don't change are
+     * never re-registered: Android checks policies in registration order, so keeping ours
+     * registered is what keeps it ahead of policies registered later (e.g. Android Auto).
+     */
+    private class Active(
+        val key: String,
+        val policy: Any,
+        val bridges: List<Bridge>,
+        val mixAddresses: Set<String>,
+        val log: List<String>,
+    )
+
+    private val actives = LinkedHashMap<String, Active>()
 
     private fun applyInternal(force: Boolean) {
         val am = audioManager ?: return
@@ -265,16 +280,34 @@ class RouterUserService : IRouterService.Stub {
                 }
             }
 
-            val signature = groups.entries.joinToString(";") { (id, g) -> "$id:${g.second.sorted()}" }
-            if (!force && signature == appliedSignature && (policy != null || groups.isEmpty())) return
-            appliedSignature = signature
-            unregister()
-            if (groups.isNotEmpty()) {
-                val code = register(ctx, am, groups.values.toList())
-                if (code != 0) lines.add(0, "⚠ Android rejected the routing policy (code $code)")
+            // Another app's capture policy (Android Auto, screen casting) is active if there are
+            // remote-submix outputs that aren't ours. It would also capture our bridge's audio,
+            // so route directly instead of bridging while it's active.
+            val ours = actives.values.flatMap { it.mixAddresses }
+            val foreign = outputs.filter { d ->
+                d.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX && ours.none { d.address.contains(it) }
             }
-            if (groups.isNotEmpty()) lines += "Routing policy: $lastRegister"
-            bridgeLog.forEach { lines += it }
+            val projection = foreign.isNotEmpty()
+
+            val desired = LinkedHashMap<String, Pair<AudioDeviceInfo, List<Int>>>()
+            for ((device, uids) in groups.values) {
+                val bridge = device.type !in BT_TYPES && !projection
+                val key = "${device.id}:${device.type}:${uids.distinct().sorted()}:${if (bridge) "bridge" else "direct"}"
+                desired[key] = device to uids.distinct()
+            }
+
+            // Drop groups that are no longer wanted, keep unchanged ones as they are.
+            for (key in actives.keys.toList()) if (key !in desired) unregister(actives.remove(key)!!)
+            for ((key, g) in desired) {
+                if (key in actives) continue
+                val bridge = key.endsWith(":bridge")
+                val active = registerGroup(ctx, am, key, g.first, g.second, bridge)
+                if (active != null) actives[key] = active
+            }
+
+            if (projection) lines += "Android Auto / casting detected: routing directly (no bridge)"
+            for (a in actives.values) a.log.forEach { lines += it }
+            for (a in actives.values) a.bridges.forEach { lines += "bridge: ${it.state()}" }
             if (mixStatus.isNotEmpty()) lines += mixStatus
             lastStatus = if (lines.isEmpty()) "No active rules" else lines.joinToString("\n")
         } catch (t: Throwable) {
@@ -296,13 +329,18 @@ class RouterUserService : IRouterService.Stub {
             else -> false
         }
 
-    private fun register(ctx: Context, am: AudioManager, groups: List<Pair<AudioDeviceInfo, List<Int>>>): Int {
+    private fun registerGroup(
+        ctx: Context, am: AudioManager, key: String,
+        device: AudioDeviceInfo, uids: List<Int>, bridge: Boolean,
+    ): Active? {
         val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
         val mixBuilderCls = Class.forName("android.media.audiopolicy.AudioMix\$Builder")
         val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
         val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
         val policyCls = Class.forName("android.media.audiopolicy.AudioPolicy")
+        val name = "${device.productName} (${typeName(device.type)})"
+        val log = mutableListOf<String>()
 
         val format = AudioFormat.Builder()
             .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -310,81 +348,77 @@ class RouterUserService : IRouterService.Stub {
             .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
             .build()
 
-        val loopbackMixes = mutableListOf<Pair<Any, AudioDeviceInfo>>()
         val policyBuilder = policyBuilderCls.getConstructor(Context::class.java).newInstance(ctx)
         try {
             policyBuilderCls.getMethod("setLooper", Looper::class.java).invoke(policyBuilder, handler!!.looper)
         } catch (_: Throwable) { }
 
-        for ((device, uids) in groups) {
-            val rb = ruleBuilderCls.getConstructor().newInstance()
-            val addRule = ruleBuilderCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
-            for (uid in uids.distinct()) addRule.invoke(rb, RULE_MATCH_UID, uid)
-            val rule = ruleBuilderCls.getMethod("build").invoke(rb)
+        val rb = ruleBuilderCls.getConstructor().newInstance()
+        val addRule = ruleBuilderCls.getMethod("addMixRule", Int::class.javaPrimitiveType, Any::class.java)
+        for (uid in uids) addRule.invoke(rb, RULE_MATCH_UID, uid)
+        val rule = ruleBuilderCls.getMethod("build").invoke(rb)
 
-            val mb = mixBuilderCls.getConstructor(ruleCls).newInstance(rule)
-            mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mb, format)
-            // Bluetooth targets: route directly. Other targets (speaker, wired): capture the
-            // app's audio and replay it ourselves on a separate low-latency stream, because
-            // many phones share one stream between speaker and Bluetooth and can't split it.
-            val bridge = device.type !in BT_TYPES
-            if (bridge) {
-                mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_LOOP_BACK)
-            } else {
-                mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_RENDER)
-                mixBuilderCls.getMethod("setDevice", AudioDeviceInfo::class.java).invoke(mb, device)
-            }
-            val mix = mixBuilderCls.getMethod("build").invoke(mb)
-            if (bridge) loopbackMixes += mix!! to device
-
-            policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, mix)
+        val mb = mixBuilderCls.getConstructor(ruleCls).newInstance(rule)
+        mixBuilderCls.getMethod("setFormat", AudioFormat::class.java).invoke(mb, format)
+        // Bridge: capture the app's audio and replay it on our own low-latency stream, because
+        // many phones share one stream between speaker and Bluetooth and can't split it.
+        if (bridge) {
+            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_LOOP_BACK)
+        } else {
+            mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_RENDER)
+            mixBuilderCls.getMethod("setDevice", AudioDeviceInfo::class.java).invoke(mb, device)
         }
+        val mix = mixBuilderCls.getMethod("build").invoke(mb)!!
+        policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, mix)
 
-        val newPolicy = policyBuilderCls.getMethod("build").invoke(policyBuilder)
+        val newPolicy = policyBuilderCls.getMethod("build").invoke(policyBuilder)!!
         val code = AudioManager::class.java.getMethod("registerAudioPolicy", policyCls)
             .invoke(am, newPolicy) as Int
-        lastRegister = "registerAudioPolicy -> $code (${groups.size} mix(es))"
-        affinityLog.clear()
-        if (code == 0) {
-            policy = newPolicy
-            bridgeLog.clear()
-            for ((mix, device) in loopbackMixes) {
-                try {
-                    val rec = policyCls.getMethod("createAudioRecordSink", mixCls).invoke(newPolicy, mix) as AudioRecord?
-                        ?: error("Android returned no capture stream")
-                    bridges += Bridge(rec, device, ctx).also { it.start() }
-                    bridgeLog += "bridge -> ${device.productName} (${device.type}) started"
-                } catch (t: Throwable) {
-                    val c = t.cause ?: t
-                    bridgeLog += "bridge -> ${device.productName} FAILED: ${c.javaClass.simpleName}: ${c.message}"
-                    Log.e(TAG, "bridge", c)
-                }
-            }
-            // Also pin each app to its device; car audio uses this to keep zones apart.
-            for ((device, uids) in groups) for (uid in uids.distinct()) {
-                try {
-                    val ok = policyCls.getMethod("setUidDeviceAffinity", Int::class.javaPrimitiveType, List::class.java)
-                        .invoke(newPolicy, uid, listOf(device))
-                    affinityLog += "uid $uid -> ${device.productName} (${device.type}): $ok"
-                } catch (t: Throwable) {
-                    val c = t.cause ?: t
-                    affinityLog += "uid $uid affinity failed: ${c.javaClass.simpleName}: ${c.message}"
-                }
+        if (code != 0) {
+            log += "⚠ Android rejected routing to $name (code $code)"
+            lastStatus = log.joinToString("\n")
+            return null
+        }
+        log += "routing ${if (bridge) "via bridge" else "directly"} to $name: registered"
+
+        val addresses = mutableSetOf<String>()
+        try {
+            (mixCls.getMethod("getRegistration").invoke(mix) as String?)?.takeIf { it.isNotEmpty() }?.let { addresses += it }
+        } catch (_: Throwable) { }
+
+        val bridges = mutableListOf<Bridge>()
+        if (bridge) {
+            try {
+                val rec = policyCls.getMethod("createAudioRecordSink", mixCls).invoke(newPolicy, mix) as AudioRecord?
+                    ?: error("Android returned no capture stream")
+                bridges += Bridge(rec, device, ctx).also { it.start() }
+            } catch (t: Throwable) {
+                val c = t.cause ?: t
+                log += "bridge to $name FAILED: ${c.javaClass.simpleName}: ${c.message}"
+                Log.e(TAG, "bridge", c)
             }
         }
-        return code
+        return Active(key, newPolicy, bridges, addresses, log)
     }
 
-    private fun unregister() {
-        bridges.forEach { it.shutdown() }
-        bridges.clear()
-        val p = policy ?: return
-        policy = null
+    private fun typeName(t: Int) = when (t) {
+        AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
+        in BT_TYPES -> "bluetooth"
+        in WIRED_TYPES -> "wired"
+        else -> "type $t"
+    }
+
+    private fun unregisterAll() {
+        for (a in actives.values) unregister(a)
+        actives.clear()
+    }
+
+    private fun unregister(a: Active) {
+        a.bridges.forEach { it.shutdown() }
         val am = audioManager ?: return
-        val policyCls = p.javaClass
         for (name in listOf("unregisterAudioPolicy", "unregisterAudioPolicyAsync")) {
             try {
-                AudioManager::class.java.getMethod(name, policyCls).invoke(am, p)
+                AudioManager::class.java.getMethod(name, a.policy.javaClass).invoke(am, a.policy)
                 return
             } catch (_: NoSuchMethodException) {
             } catch (t: Throwable) {

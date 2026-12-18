@@ -287,7 +287,9 @@ class RouterUserService : IRouterService.Stub {
             val foreign = outputs.filter { d ->
                 d.type == AudioDeviceInfo.TYPE_REMOTE_SUBMIX && ours.none { d.address.contains(it) }
             }
-            val projection = foreign.isNotEmpty()
+            // If we can't tell our own capture devices apart, don't guess (avoids flip-flopping).
+            val unknownOurs = actives.values.any { it.bridges.isNotEmpty() && it.mixAddresses.isEmpty() }
+            val projection = !unknownOurs && foreign.isNotEmpty()
 
             val desired = LinkedHashMap<String, Pair<AudioDeviceInfo, List<Int>>>()
             for ((device, uids) in groups.values) {

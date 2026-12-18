@@ -454,7 +454,7 @@ class RouterUserService : IRouterService.Stub {
                 synchronized(this@RouterUserService) {
                     val withIds = actives.values.filter { it.regId != null }
                     if (withIds.isNotEmpty()) {
-                        val dump = run("dumpsys", "audio")
+                        val dump = this@RouterUserService.run("dumpsys", "audio")
                         val lost = withIds.filter { !dump.contains("reg:${it.regId}") }
                         if (lost.isNotEmpty()) {
                             lost.forEach { actives.remove(it.key); it.bridges.forEach { b -> b.shutdown() } }

@@ -61,6 +61,7 @@ class RouterUserService : IRouterService.Stub {
             val am = ctx.getSystemService(AudioManager::class.java) ?: error("No AudioManager")
             audioManager = am
             am.registerAudioDeviceCallback(deviceCallback, handler)
+            handler?.postDelayed(healthCheck, 5000)
             lastStatus = "Ready (uid ${Process.myUid()})"
         } catch (t: Throwable) {
             Log.e(TAG, "setup failed", t)
@@ -161,9 +162,9 @@ class RouterUserService : IRouterService.Stub {
         appendLine(saveFullDumps())
         appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), ${Build.DISPLAY}")
         appendLine("Router uid: ${Process.myUid()}, context pkg: ${context?.opPackageName}")
-        appendLine("Active routes: ${actives.size}")
+        appendLine("Active routes: ${actives.size}, restored after reset: $restoreCount")
         actives.values.forEach { a ->
-            appendLine("Route ${a.key} addrs=${a.mixAddresses}")
+            appendLine("Route ${a.key} reg=${a.regId} addrs=${a.mixAddresses}")
             a.log.forEach { appendLine("  $it") }
             a.bridges.forEach { appendLine("  Bridge state: ${it.state()}") }
         }
@@ -250,6 +251,7 @@ class RouterUserService : IRouterService.Stub {
         val bridges: List<Bridge>,
         val mixAddresses: Set<String>,
         val log: List<String>,
+        val regId: String?,
     )
 
     private val actives = LinkedHashMap<String, Active>()
@@ -319,6 +321,7 @@ class RouterUserService : IRouterService.Stub {
             }
 
             if (projection) lines += "Android Auto / casting detected: routing directly (no bridge)"
+            if (restoreCount > 0) lines += "Restored routing $restoreCount time(s) after the audio system reset it"
             for (a in actives.values) a.log.forEach { lines += it }
             for (a in actives.values) a.bridges.forEach { lines += "bridge: ${it.state()}" }
             if (mixStatus.isNotEmpty()) lines += mixStatus
@@ -430,8 +433,43 @@ class RouterUserService : IRouterService.Stub {
                 Log.e(TAG, "bridge", c)
             }
         }
-        return Active(key, newPolicy, bridges, addresses, log)
+        return Active(key, newPolicy, bridges, addresses, log, registrationId(newPolicy))
     }
+
+    private fun registrationId(policy: Any): String? = try {
+        policy.javaClass.getMethod("getRegistration").invoke(policy) as String?
+    } catch (_: Throwable) {
+        try {
+            policy.javaClass.getDeclaredField("mRegistrationId").apply { isAccessible = true }.get(policy) as String?
+        } catch (_: Throwable) { null }
+    }?.takeIf { it.isNotEmpty() }
+
+    /**
+     * Some phones' audio system crashes and restarts, silently dropping our routing.
+     * Check that each of our policies is still registered, and re-register lost ones.
+     */
+    private val healthCheck = object : Runnable {
+        override fun run() {
+            try {
+                synchronized(this@RouterUserService) {
+                    val withIds = actives.values.filter { it.regId != null }
+                    if (withIds.isNotEmpty()) {
+                        val dump = run("dumpsys", "audio")
+                        val lost = withIds.filter { !dump.contains("reg:${it.regId}") }
+                        if (lost.isNotEmpty()) {
+                            lost.forEach { actives.remove(it.key); it.bridges.forEach { b -> b.shutdown() } }
+                            restoreCount += lost.size
+                            applyInternal(force = false)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "health check", t)
+            }
+            handler?.postDelayed(this, 5000)
+        }
+    }
+    @Volatile private var restoreCount = 0
 
     private fun typeName(t: Int) = when (t) {
         AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"

@@ -260,24 +260,35 @@ class RouterUserService : IRouterService.Stub {
         try {
             val rules = JSONArray(rulesJson)
             val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-            val groups = LinkedHashMap<Int, Pair<AudioDeviceInfo, MutableList<Int>>>()
             val lines = mutableListOf<String>()
 
+            // Target -> apps. Bluetooth targets are kept even while disconnected, so their
+            // routing stays registered (and ahead of Android Auto) when the device connects.
+            class Target(val key: String, val device: AudioDeviceInfo?, val btAddress: String, val bt: Boolean)
+            val groups = LinkedHashMap<String, Pair<Target, MutableList<Int>>>()
             for (i in 0 until rules.length()) {
                 val r = rules.getJSONObject(i)
                 val label = r.optString("label")
                 val target = r.optString("name")
-                val device = outputs.firstOrNull {
-                    matches(it, r.optString("type"), r.optString("address"), target)
-                }
-                if (r.optString("type") == "none") {
+                val type = r.optString("type")
+                val address = r.optString("address")
+                val device = outputs.firstOrNull { matches(it, type, address, target) }
+                if (type == "none") {
                     lines += "• $label → normal output (plays alongside)"
-                } else if (device == null) {
-                    lines += "• $label → $target  (not connected, using normal output)"
-                } else {
-                    groups.getOrPut(device.id) { device to mutableListOf() }.second += r.getInt("uid")
-                    lines += "• $label → $target  ✓"
+                    continue
                 }
+                val t = when {
+                    type == "bt" && address.isNotEmpty() ->
+                        Target("bt:${address.uppercase()}", device, address.uppercase(), true)
+                    device != null -> Target("dev:${device.id}:${device.type}", device, "", device.type in BT_TYPES)
+                    else -> null
+                }
+                if (t == null) {
+                    lines += "• $label → $target  (not connected, using normal output)"
+                    continue
+                }
+                groups.getOrPut(t.key) { t to mutableListOf() }.second += r.getInt("uid")
+                lines += if (device != null) "• $label → $target  ✓" else "• $label → $target  (waiting for it to connect)"
             }
 
             // Another app's capture policy (Android Auto, screen casting) is active if there are
@@ -291,11 +302,11 @@ class RouterUserService : IRouterService.Stub {
             val unknownOurs = actives.values.any { it.bridges.isNotEmpty() && it.mixAddresses.isEmpty() }
             val projection = !unknownOurs && foreign.isNotEmpty()
 
-            val desired = LinkedHashMap<String, Pair<AudioDeviceInfo, List<Int>>>()
-            for ((device, uids) in groups.values) {
-                val bridge = device.type !in BT_TYPES && !projection
-                val key = "${device.id}:${device.type}:${uids.distinct().sorted()}:${if (bridge) "bridge" else "direct"}"
-                desired[key] = device to uids.distinct()
+            val desired = LinkedHashMap<String, Pair<Target, List<Int>>>()
+            for ((t, uids) in groups.values) {
+                val bridge = !t.bt && !projection
+                val key = "${t.key}:${uids.distinct().sorted()}:${if (bridge) "bridge" else "direct"}"
+                desired[key] = t to uids.distinct()
             }
 
             // Drop groups that are no longer wanted, keep unchanged ones as they are.
@@ -303,7 +314,7 @@ class RouterUserService : IRouterService.Stub {
             for ((key, g) in desired) {
                 if (key in actives) continue
                 val bridge = key.endsWith(":bridge")
-                val active = registerGroup(ctx, am, key, g.first, g.second, bridge)
+                val active = registerGroup(ctx, am, key, g.first.device, g.first.btAddress, g.second, bridge)
                 if (active != null) actives[key] = active
             }
 
@@ -333,7 +344,7 @@ class RouterUserService : IRouterService.Stub {
 
     private fun registerGroup(
         ctx: Context, am: AudioManager, key: String,
-        device: AudioDeviceInfo, uids: List<Int>, bridge: Boolean,
+        device: AudioDeviceInfo?, btAddress: String, uids: List<Int>, bridge: Boolean,
     ): Active? {
         val ruleBuilderCls = Class.forName("android.media.audiopolicy.AudioMixingRule\$Builder")
         val ruleCls = Class.forName("android.media.audiopolicy.AudioMixingRule")
@@ -341,7 +352,7 @@ class RouterUserService : IRouterService.Stub {
         val mixCls = Class.forName("android.media.audiopolicy.AudioMix")
         val policyBuilderCls = Class.forName("android.media.audiopolicy.AudioPolicy\$Builder")
         val policyCls = Class.forName("android.media.audiopolicy.AudioPolicy")
-        val name = "${device.productName} (${typeName(device.type)})"
+        val name = if (device != null) "${device.productName} (${typeName(device.type)})" else "Bluetooth $btAddress"
         val log = mutableListOf<String>()
 
         val format = AudioFormat.Builder()
@@ -368,7 +379,26 @@ class RouterUserService : IRouterService.Stub {
             mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_LOOP_BACK)
         } else {
             mixBuilderCls.getMethod("setRouteFlags", Int::class.javaPrimitiveType).invoke(mb, ROUTE_FLAG_RENDER)
-            mixBuilderCls.getMethod("setDevice", AudioDeviceInfo::class.java).invoke(mb, device)
+            var byAddress = false
+            if (btAddress.isNotEmpty()) try {
+                // Target the headset by address, so this works whether or not it's connected now.
+                val internal = AudioDeviceInfo::class.java
+                    .getMethod("convertDeviceTypeToInternalDevice", Int::class.javaPrimitiveType)
+                    .invoke(null, device?.type ?: AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) as Int
+                mixBuilderCls.getDeclaredMethod("setDevice", Int::class.javaPrimitiveType, String::class.java)
+                    .apply { isAccessible = true }
+                    .invoke(mb, internal, btAddress)
+                byAddress = true
+            } catch (t: Throwable) {
+                log += "note: can't target by address (${(t.cause ?: t).javaClass.simpleName})"
+            }
+            if (!byAddress) {
+                if (device == null) {
+                    log += "waiting for $name to connect"
+                    return null
+                }
+                mixBuilderCls.getMethod("setDevice", AudioDeviceInfo::class.java).invoke(mb, device)
+            }
         }
         val mix = mixBuilderCls.getMethod("build").invoke(mb)!!
         policyBuilderCls.getMethod("addMix", mixCls).invoke(policyBuilder, mix)
@@ -393,7 +423,7 @@ class RouterUserService : IRouterService.Stub {
             try {
                 val rec = policyCls.getMethod("createAudioRecordSink", mixCls).invoke(newPolicy, mix) as AudioRecord?
                     ?: error("Android returned no capture stream")
-                bridges += Bridge(rec, device, ctx).also { it.start() }
+                bridges += Bridge(rec, device!!, ctx).also { it.start() }
             } catch (t: Throwable) {
                 val c = t.cause ?: t
                 log += "bridge to $name FAILED: ${c.javaClass.simpleName}: ${c.message}"
